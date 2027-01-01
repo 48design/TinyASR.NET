@@ -33,6 +33,8 @@ The live encoder consumes 77 feature frames initially and advances by 64 frames 
 
 For a short utterance up to 30 seconds, call `model.Transcribe(pcm)` for greedy decoding or `model.Transcribe(pcm, beamWidth: 4)` for TDT beam search. Full-context attention grows quadratically with duration.
 
+For approximate word timestamps in greedy mode, call `model.TranscribeWords(pcm)` offline or `session.GetWords()` during streaming and after `Finish()`. Each snapshot contains text, start and end times relative to the first sample. The algorithm groups SentencePiece tokens, shifts their 40 ms frame positions back by 320 ms and joins gaps of up to 120 ms. It clips times to the input duration and does not trim silence using VAD. The last word can change as new tokens arrive.
+
 ### Speech detection and second pass
 
 Download and decompress [silero_vad.onnx.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/silero_vad.onnx.gz). Use the same model instance as above.
@@ -54,7 +56,7 @@ The detector evaluates 512 samples at a time. This implementation keeps up to 32
 
 The supported target is the linked **fr-de TZF5** checkpoint. German was tested with human speech. French is selectable but unvalidated. Newer models with the same language pair can use different architectures.
 
-Outstanding upstream features include other TZF versions and Zapformer, other language bundles, automatic language identification, contextual phrase biasing, word-level timing, learned endpoint and paragraph models, full writing rules, multithreaded scheduling and ARM-specific kernels. The streaming session policy is specific to this port. See [upstream TinyASR](https://github.com/dkaraush/tinyasr) for the full feature set.
+Outstanding upstream features include other TZF versions and Zapformer, other language bundles, automatic language identification, contextual phrase biasing, VAD-based trimming of word times, learned endpoint and paragraph models, full writing rules, multithreaded scheduling and ARM-specific kernels. The streaming session policy is specific to this port. See [upstream TinyASR](https://github.com/dkaraush/tinyasr) for the full feature set.
 
 ## Can C# keep up with the Rust kernels?
 

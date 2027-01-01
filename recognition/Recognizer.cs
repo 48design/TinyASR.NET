@@ -18,8 +18,18 @@ public sealed class Recognizer : IDisposable
         lang = Array.FindIndex(new[] { weights.Text["lang.0"], weights.Text["lang.1"] }, s => s == language);
         if (lang < 0) { weights.Dispose(); throw new ArgumentException("Expected de or fr.", nameof(language)); }
     }
-    public string Transcribe(ReadOnlySpan<float> pcm, int beamWidth = 1)
+    public string Transcribe(ReadOnlySpan<float> pcm, int beamWidth = 1) =>
+        Run(pcm, beamWidth, out _);
+
+    public Word[] TranscribeWords(ReadOnlySpan<float> pcm)
     {
+        Run(pcm, 1, out Decoder? decoder);
+        return decoder?.GetWords(pcm.Length) ?? [];
+    }
+
+    string Run(ReadOnlySpan<float> pcm, int beamWidth, out Decoder? decoder)
+    {
+        decoder = null;
         ObjectDisposedException.ThrowIf(disposed, this);
         if (beamWidth is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(beamWidth));
         int n = LogMel.FrameCount(pcm.Length);
@@ -27,7 +37,7 @@ public sealed class Recognizer : IDisposable
         if (n > 3000) throw new ArgumentException("Use streaming for clips over 30 seconds.");
         var features = new float[n * 80];
         for (int i = 0; i < n; i++) mel.Frame(pcm, i, features.AsSpan(i * 80));
-        var decoder = new Decoder(weights, lang);
+        decoder = new Decoder(weights, lang);
         var encoded = new Encoder(weights, lang, false).Encode(features);
         if (beamWidth > 1) return decoder.Search(encoded, beamWidth);
         decoder.Decode(encoded);
@@ -44,7 +54,10 @@ public sealed class Recognizer : IDisposable
         readonly Decoder decoder;
         readonly List<float> audio = [];
         int start;
+        long samples;
+        public Word[] GetWords() => decoder.GetWords(samples);
         bool closed;
+        readonly float[] features = new float[77 * 80];
         internal Session(Recognizer model)
         {
             ObjectDisposedException.ThrowIf(model.disposed, model);
@@ -57,6 +70,7 @@ public sealed class Recognizer : IDisposable
         {
             ObjectDisposedException.ThrowIf(owner.disposed, owner);
             if (closed) throw new InvalidOperationException("Stream has finished.");
+            samples += pcm.Length;
             while (!pcm.IsEmpty)
             {
                 int count = Math.Min(16000, pcm.Length);
@@ -69,7 +83,7 @@ public sealed class Recognizer : IDisposable
         {
             while (LogMel.FrameCount(audio.Count, final) >= start + 77)
             {
-                var feat = new float[77 * 80];
+                var feat = features;
                 for (int i = 0; i < 77; i++) owner.mel.Frame(CollectionsMarshal.AsSpan(audio), start + i, feat.AsSpan(i * 80));
                 decoder.Decode(encoder.Encode(feat));
                 audio.RemoveRange(0, (start + 63) * 160);
@@ -78,7 +92,7 @@ public sealed class Recognizer : IDisposable
         }
         public string Finish()
         {
-            if (!closed) { Push(new float[16000]); Process(true); closed = true; }
+            if (!closed) { Push(new float[16000]); samples -= 16000; Process(true); closed = true; }
             return Text;
         }
     }
@@ -92,6 +106,8 @@ internal sealed partial class Decoder
     readonly float[] h = new float[512], cell = new float[512];
     float[] pred = [];
     int skip, run, prev;
+    long frame;
+    readonly List<(int Token, long Frame)> emissions = [];
     public string Text => text.ToString().Trim();
     public Decoder(Weights weights, int language)
     {
@@ -145,13 +161,18 @@ internal sealed partial class Decoder
             for (int j = d + 1; j < dur.Length; j++) if (dur[j] > dur[d]) d = j;
             if (best != 0)
             {
-                text.Append(w.Pieces[best].Replace('▁', ' '));
+                if (best != 12)
+                {
+                    emissions.Add((best, frame + i));
+                    text.Append(w.Pieces[best].Replace('▁', ' '));
+                }
                 Advance(best);
             }
             run = d == 0 ? run + 1 : 0;
             if (run >= 5) { d = 1; run = 0; }
             i += d;
         }
+        frame += t;
         skip = i - t;
     }
 }

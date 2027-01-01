@@ -3,6 +3,18 @@ using TinyAsr;
 
 internal static class SpeechTests
 {
+    static void CheckWords(Word[] words, string text, int samples)
+    {
+        if (string.Join(" ", words.Select(w => w.Text)) != text) throw new Exception("Word text mismatch");
+        TimeSpan end = default;
+        foreach (var word in words)
+        {
+            if (word.Start < end || word.End <= word.Start || word.End > TimeSpan.FromSeconds(samples / 16000d))
+                throw new Exception($"Invalid time for {word}");
+            end = word.End;
+        }
+    }
+
     internal static void Run(string[] args)
     {
         if (args.Length < 2) throw new ArgumentException("Expected fr-de.tzf.gz and one raw speech recording");
@@ -11,6 +23,7 @@ internal static class SpeechTests
         if (model.Transcribe([]) != "") throw new Exception("Unexpected text for empty audio.");
         string offline = model.Transcribe(pcm);
         if (string.IsNullOrWhiteSpace(offline)) throw new Exception("Empty offline result");
+        CheckWords(model.TranscribeWords(pcm), offline, pcm.Length);
         var first = model.StartStream();
         first.Push(pcm);
         var expected = first.Finish();
@@ -25,6 +38,8 @@ internal static class SpeechTests
             partial |= second.Text.Length > 0;
         }
         if (!partial || second.Finish() != expected) throw new Exception("Packet size changed the transcript");
+        CheckWords(first.GetWords(), expected, pcm.Length);
+        if (!first.GetWords().SequenceEqual(second.GetWords())) throw new Exception("Packet size changed timing");
         if (args.Length > 2)
         {
             var detector = new SpeechDetector(args[2]);

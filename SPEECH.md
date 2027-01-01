@@ -31,7 +31,7 @@ Six of eight final strings matched exactly. The offline result for clip 2 (zero-
 | 000003 | 1397 | 220 | 1054 | 348 |
 | Total | 9958 | 2556 | 6793 | 3212 |
 
-One sequential pass per implementation on logical CPU 3 of a shared virtual AMD EPYC 9V74, .NET 11.0.1 and Rust 1.101.0, both Release. Model loading and input file reads were excluded. First-call JIT cost, session creation and finalization were included. Wall-clock times fluctuated heavily. Streaming times describe processing prerecorded data without sleeping, not the delay before text appears. The C# port still trails Rust end to end. The isolated [INT4 benchmark](RESULTS.md) covers only part of the workload.
+Measured at [e8822522](https://github.com/48design/TinyASR.NET/commit/e8822522a558612cbd8450bc5220789bf5892f60), before adding word timestamps. One sequential pass per implementation on logical CPU 3 of a shared virtual AMD EPYC 9V74, .NET 11.0.1 and Rust 1.101.0, both Release. Model loading and input file reads were excluded. First-call JIT cost, session creation and finalization were included. Wall-clock times fluctuated heavily. Streaming times describe processing prerecorded data without sleeping, not the delay before text appears. The C# port still trails Rust end to end. The isolated [INT4 benchmark](RESULTS.md) covers only part of the workload.
 
 Optimizations include prepacked VNNI projections, vectorized depthwise filters and a SIMD implementation of the upstream activation polynomials. Floating-point reduction order and platform-dependent approximations can change token decisions. The recognizer still allocates intermediate arrays. Allocation-free measurements apply only to the INT4 kernel.
 
