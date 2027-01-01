@@ -1,3 +1,4 @@
+using static GermanWer;
 using System.Globalization;
 
 static partial class SpeechReport

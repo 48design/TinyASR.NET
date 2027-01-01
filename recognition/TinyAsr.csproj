@@ -3,15 +3,20 @@
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <PackageId>TinyASR.NET</PackageId>
-    <Version>0.1.0-preview.1</Version>
-    <Authors>48design</Authors>
-    <Description>On-device speech recognition for .NET 11. Includes managed Zipformer and Zapformer inference, live transcription, voice activity detection, language identification and paragraph formatting. Models are supplied separately.</Description>
-    <PackageTags>speech-recognition;asr;streaming;transcription;tinyasr;simd;int4</PackageTags>
+    <PackageId>48DESIGN.TinyASR.NET</PackageId>
+    <Version>0.1.0-preview.2</Version>
+    <Title>TinyASR.NET by 48DESIGN GmbH</Title>
+    <Authors>48DESIGN GmbH</Authors>
+    <Company>48DESIGN GmbH</Company>
+    <Copyright>Copyright © 48DESIGN GmbH and TinyASR contributors</Copyright>
+    <Description>Local speech recognition for .NET 11 in C#. This independent port of dkaraush/TinyASR supports offline and streaming transcription, word timestamps, Silero voice detection and language identification. The CPU package has no external dependencies. Download model weights separately.</Description>
+    <PackageTags>speech-to-text;speech-recognition;asr;streaming;offline;transcription;tinyasr;zipformer;simd;int4;48design</PackageTags>
+    <PackageReleaseNotes>Includes the three CPU assemblies, live corrections, optional fast finalization and prepacked model caching. See https://github.com/48design/TinyASR.NET/blob/main/LIVE_PERFORMANCE.md for benchmark data.</PackageReleaseNotes>
     <PackageProjectUrl>https://github.com/48design/TinyASR.NET</PackageProjectUrl>
     <RepositoryUrl>https://github.com/48design/TinyASR.NET.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <!-- Both referenced projects ship under lib/net11.0. There is intentionally no dependency group. -->
     <NoWarn>$(NoWarn);NU5128</NoWarn>
@@ -22,7 +27,8 @@
     <InternalsVisibleTo Include="Tests" />
     <ProjectReference Include="../audio/TinyAsr.Audio.csproj" />
     <ProjectReference Include="../src/TinyAsr.Int4.csproj" />
-    <None Include="../README.md;../LICENSE;../NOTICE.md" Pack="true" PackagePath="/" />
+    <None Update="README.md" Pack="true" PackagePath="/" />
+    <None Include="../assets/icon.png;../LICENSE;../NOTICE.md" Pack="true" PackagePath="/" />
   </ItemGroup>
   <Target Name="PackCpuAssemblies">
     <ItemGroup>

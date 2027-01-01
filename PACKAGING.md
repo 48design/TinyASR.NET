@@ -1,28 +1,34 @@
 # TinyASR.NET CPU package
 
-The local preview targets .NET 11. One package provides `TinyAsr.dll`, `TinyAsr.Audio.dll` and `TinyAsr.Int4.dll` under `lib/net11.0`. It has no NuGet dependencies. The archive includes the README, Apache 2.0 license and third-party notices. The optional [GPU project](HARDWARE.md), CLI and model weights are separate.
+[48DESIGN GmbH](https://www.48design.de/) packages this independent [TinyASR](https://github.com/dkaraush/tinyasr) port as **[48DESIGN.TinyASR.NET](https://www.nuget.org/packages/48DESIGN.TinyASR.NET/0.1.0-preview.2)**. The package ID includes the company prefix. The C# namespace remains `TinyAsr`. The unprefixed NuGet package is a separate project.
 
-## Pack and install locally
+The .NET 11 package contains `TinyAsr.dll`, `TinyAsr.Audio.dll` and `TinyAsr.Int4.dll` under `lib/net11.0`. It has no NuGet dependencies. The archive includes the [package README](recognition/README.md), icon, Apache 2.0 license and third-party notices. The optional [GPU project](HARDWARE.md), [Windows benchmark](windows/README.md), CLI and model weights are separate.
 
-Run these commands from the repository root with the .NET 11 SDK. The temporary consumer restores from the local feed into a fresh package cache so a previous build with the same version cannot mask a packaging problem.
+## Install from a local feed
 
-```bash
-feed="$PWD/artifacts/packages"
-dotnet pack recognition/TinyAsr.csproj -c Release -o "$feed"
+Use the [Quick start](README.md#quick-start) for a published version. To try the preview directly from a local `.nupkg`, put the file in an empty folder. In a .NET 11 project, point the package manager at that folder.
 
-cd "$(mktemp -d)"
-export NUGET_PACKAGES="$PWD/packages"
-dotnet new console --name Probe --framework net11.0 --no-restore
-cd Probe
-dotnet package add TinyASR.NET --version 0.1.0-preview.1 --no-restore
-dotnet restore --source "$feed"
+```text
+dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.2 --source "C:\Packages"
 ```
 
-This creates a local preview only. Use a new version for each distributed build.
+## Build and verify a local package
+
+From the repository root, run these PowerShell commands with the .NET 11 SDK. The sample creates an isolated project and package cache so a prior build with the same version cannot mask a packaging problem.
+
+```powershell
+$feed = Join-Path $PWD 'artifacts/packages'
+dotnet pack recognition/TinyAsr.csproj -c Release -o $feed
+$probe = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+dotnet new console -o $probe -n Probe -f net11.0 --no-restore
+Set-Location $probe
+dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.2 --no-restore
+dotnet restore --source $feed --packages ./packages
+```
 
 ## Verify recognition
 
-Replace `Probe/Program.cs` with the following code. Use the [German model](README.md#recognize-german-speech), a short recording in raw 16 kHz mono float32 little-endian PCM and the [Silero model](LIVE.md). Supply trusted model files and check their individual licenses.
+Replace `Program.cs` with the following code. Use the [German model](README.md#recognize-german-speech), a short recording in raw 16 kHz mono float32 little-endian PCM and the [Silero model](LIVE.md). Supply trusted model files and check their individual licenses.
 
 ```csharp
 using System.Runtime.InteropServices;
@@ -49,8 +55,11 @@ static void PrintCommits(IEnumerable<LiveEvent> events)
 }
 ```
 
-```bash
-dotnet run -c Release --no-restore -- /path/fr-de.tzf /path/de3.pcm /path/silero.onnx
+After running the [Windows benchmark](windows/README.md) once, use its cached inputs or substitute the paths to your own files.
+
+```powershell
+$cache = Join-Path $env:LOCALAPPDATA '48DESIGN\TinyASR.Benchmark\cache'
+dotnet run -c Release --no-restore -- "$cache\fr-de.tzf" "$cache\4705_13109_000003.pcm" "$cache\silero_vad.onnx"
 ```
 
 The first line contains the offline transcript. The following lines show live commits from 100 ms input blocks and the final flush. The two decoding modes can choose different words. For an interactive display, also handle partial hypotheses and replacements as described in [Live sessions](LIVE.md).

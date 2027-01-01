@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ApplicationIcon>../assets/icon.ico</ApplicationIcon>
+    <Company>48DESIGN GmbH</Company>
+    <Authors>48DESIGN GmbH</Authors>
+    <Product>TinyASR.NET Live Benchmark</Product>
+    <Version>0.1.0-preview.2</Version>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <TieredCompilation>false</TieredCompilation>
+    <DebugType>embedded</DebugType>
+    <PublishTrimmed>false</PublishTrimmed>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+  </PropertyGroup>
+  <Import Project="Inputs.props" />
+  <ItemGroup>
+    <ProjectReference Include="../gpu/TinyAsr.Gpu.csproj" />
+    <ProjectReference Include="../recognition/TinyAsr.csproj" />
+    <Compile Include="../livebench/LiveMeasurement.cs" Link="LiveMeasurement.cs" />
+    <Compile Include="../cli/GermanWer.cs" Link="GermanWer.cs" />
+    <None Include="../LICENSE;../NOTICE.md" CopyToPublishDirectory="PreserveNewest" Link="licenses/%(Filename)%(Extension)" />
+    <None Include="$(NuGetPackageRoot)/ilgpu/1.5.3/LICENSE*.txt" Link="licenses/ILGPU-%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="README.md" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="CopyRuntimeNotices" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-x64' and '$(SelfContained)' == 'true'">
+    <ItemGroup>
+      <_CoreRuntime Include="@(ResolvedRuntimePack)" Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_CoreRuntime->'%(PackageDirectory)/LICENSE.TXT')" DestinationFiles="$(PublishDir)licenses/dotnet-LICENSE.txt" />
+    <Copy SourceFiles="@(_CoreRuntime->'%(PackageDirectory)/THIRD-PARTY-NOTICES.TXT')" DestinationFiles="$(PublishDir)licenses/dotnet-THIRD-PARTY-NOTICES.txt" />
+  </Target>
+  <Target Name="PinReference" BeforeTargets="GetAssemblyAttributes" Condition="'$(RustBinary)' != ''">
+    <GetFileHash Files="$(RustBinary)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="ReferenceSha" />
+    </GetFileHash>
+    <ItemGroup>
+      <AssemblyMetadata Include="ReferenceSha256" Value="$(ReferenceSha)" />
+    </ItemGroup>
+  </Target>
+  <ItemGroup Condition="'$(RustBinary)' != ''">
+    <None Include="$(RustBinary)" Link="reference/tinyasr-reference.exe" CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
+  </ItemGroup>
+</Project>

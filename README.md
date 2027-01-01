@@ -1,16 +1,63 @@
 # TinyASR.NET
 
-An independent C# port of [TinyASR by dkaraush](https://github.com/dkaraush/tinyasr), developed by [48design](https://github.com/48design) for local speech recognition on .NET 11.
+**Local speech recognition in C# for .NET 11.** Transcribe recordings, show live text and receive sentence commits with word timestamps. The CPU package runs offline without a Rust binary, ONNX Runtime or cloud API. Weights are a separate download.
 
-Run Zipformer or Zapformer speech recognition on the CPU, stream microphone samples or transcribe a recording. The .NET 11 runtime path is written in C# and needs no Rust binary, ONNX Runtime or cloud service. Models are downloaded separately.
+[48DESIGN GmbH](https://www.48design.de/) maintains this independent port of [TinyASR by dkaraush](https://github.com/dkaraush/tinyasr) under [Apache 2.0](LICENSE).
 
-[Live benchmarks](LIVE_PERFORMANCE.md) · [German speech performance](PERFORMANCE.md) · [Live sessions](LIVE.md) · [Long recordings](RECORDINGS.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
+[Quick start](#quick-start) · [Windows benchmark](windows/README.md) · [C# vs Rust](#live-benchmarks) · [Live sessions](LIVE.md) · [Long recordings](RECORDINGS.md) · [CPU tuning and CUDA](HARDWARE.md) · [Model caching](STARTUP.md)
 
-On **12 German recordings from nine speakers**, the full live pipeline with Silero and beam search reached **2.53× Rust throughput** using the respective defaults. The default C# correction interval is 3.2 seconds during continuous speech. At the upstream interval of 320 ms it reached **1.19×**. Both settings support earlier corrections at pauses and causal partials between corrections. These are individual runs on a shared server. See [live measurements](LIVE_PERFORMANCE.md) for finalization latency, errors and reproducible commands.
+## Quick start
 
-In six earlier paired rounds on the same recordings, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. A separate [AVX2 fallback check](PERFORMANCE.md#avx2-fallback) on four of those clips reached 1.164× offline and 1.107× streaming. See [measurements and limitations](PERFORMANCE.md).
+Use the .NET 11 SDK and the full package ID **48DESIGN.TinyASR.NET**. The unprefixed NuGet package belongs to a different project. The C# namespace is `TinyAsr`.
 
-[NuGet preview](PACKAGING.md) · [CPU tuning and optional CUDA](HARDWARE.md) · [Model startup and caching](STARTUP.md) · [Beam search](BEAM.md)
+```text
+dotnet new console -n TinyAsrDemo -f net11.0
+cd TinyAsrDemo
+dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.2
+```
+
+If the [NuGet preview](https://www.nuget.org/packages/48DESIGN.TinyASR.NET/0.1.0-preview.2) is unavailable, install the [locally built package](PACKAGING.md) or reference `recognition/TinyAsr.csproj` directly.
+
+Replace `Program.cs` with this example. The two arguments are a model file and a short recording.
+
+```csharp
+using System.Runtime.InteropServices;
+using TinyAsr;
+
+using var recognizer = new Recognizer(args[0], "de");
+var bytes = File.ReadAllBytes(args[1]);
+var samples = MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
+Console.WriteLine(recognizer.Transcribe(samples, beamWidth: 4));
+```
+
+Download the [French/German model](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/fr-de.tzf.gz) and keep it compressed. Use a German clip of up to 30 seconds in **raw mono 16 kHz, little-endian float32 PCM** with samples between −1 and 1. WAV headers and encoded formats require decoding first.
+
+```text
+dotnet run -c Release -- fr-de.tzf.gz speech.pcm
+```
+
+On Windows, the [double-click benchmark](windows/README.md) downloads both models and twelve German recordings. After running it once, use the cached files directly in PowerShell.
+
+```powershell
+$cache = Join-Path $env:LOCALAPPDATA '48DESIGN\TinyASR.Benchmark\cache'
+dotnet run -c Release -- "$cache\fr-de.tzf" "$cache\4705_13109_000003.pcm"
+```
+
+## Live benchmarks
+
+The [benchmark runner](windows/README.md) replayed **187.55 seconds of German speech** from twelve recordings and nine speakers. All engines received identical audio decoded by Concentus, in 100 ms packets, with Silero and beam width four. This [single CPU run](results/runner-linux.tsv) used one virtual AMD EPYC 9V74 core on Debian 13 with .NET 11.0.1 and the [original Rust implementation](https://github.com/dkaraush/tinyasr/tree/caecfc07cc1ebc5cc13337642ae7641c56455a6d).
+
+| Engine | Time | Throughput vs Rust | Median Finish | Word errors | WER |
+|---|---:|---:|---:|---:|---:|
+| Rust | 102.121 s | 1.000× | 945.4 ms | 44 / 416 | 10.58% |
+| C# CPU | 89.147 s | 1.146× | 271.6 ms | 45 / 416 | 10.82% |
+| C# CPU Fast | 28.217 s | 3.619× | 27.6 ms | 41 / 416 | 9.86% |
+
+**Compare the first two rows for matching settings.** Both use a 320 ms correction interval and full finalization. C# processed 14.6% more audio per second with one additional word error. The Fast profile uses the default C# interval of 3.2 seconds and `FastFinish`. It performs fewer full-context passes and can change the last words. All engines can revise text at pauses. Timing affects this schedule and the resulting word error rate (WER).
+
+Finish measures the time to close a session. The benchmark excludes initialization and device capture. It measures replay speed and latency for a small sample of read speech. Use the [Windows benchmark](windows/README.md) to compare your CPU, NVIDIA GPU and Rust on the same inputs. GPU acceleration applies to selected INT4 projections. The runner reports GPU results only after verified CUDA work on your device.
+
+[Live methodology and raw measurements](LIVE_PERFORMANCE.md) · [Offline and greedy streaming results](PERFORMANCE.md) · [Beam search](BEAM.md) · [INT4 kernels](RESULTS.md)
 
 ## Choose an API
 
@@ -24,7 +71,7 @@ In six earlier paired rounds on the same recordings, C# reached **1.161× the Ru
 
 ## Recognize German speech
 
-Use [the tested fr-de.tzf.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/fr-de.tzf.gz). Keep the file compressed or decompress it to fr-de.tzf. Reference `recognition/TinyAsr.csproj` or install the [locally built CPU package](PACKAGING.md). Provide 16 kHz mono floating-point PCM in the range −1 to 1. Load trusted model files only. Reuse a recognizer sequentially and use separate instances for concurrent processing.
+Use the [quick start](#quick-start) input format for each microphone block. Both compressed and uncompressed model files work. Load trusted model files only. Reuse a recognizer sequentially and use separate instances for concurrent processing.
 
 ```csharp
 using TinyAsr;
@@ -157,7 +204,7 @@ All buffers use row-major order. Pass signed weight codes in [-8, 7] as one sbyt
 ## Implementation
 
 - Automatic selection prefers AVX-512 VNNI, then 256-bit VNNI, AVX2, Vector128 and scalar. The Vector128 path supports ARM SDOT, SSSE3 and portable SIMD. The ARM-specific instructions have not been tested on hardware. Pass a Kernel value to force a supported path.
-- NativeMemory.AlignedAlloc reserves 64-byte-aligned weight storage owned by a SafeHandle. The workspace rents a single ArrayPool<int> buffer for 32 activation rows, scales and offset corrections.
+- NativeMemory.AlignedAlloc reserves 64-byte-aligned weight storage owned by a SafeHandle. The workspace rents a single `ArrayPool<int>` buffer for 32 activation rows, scales and offset corrections.
 - Packing adds the unsigned zero point once and maps four consecutive K values to each output lane. The two-panel AVX-512 path reuses each activation broadcast across 32 outputs.
 - The AVX2 path corrects two int16 sub-sums independently for groups up to 64. Each corrected lane is bounded by 32 × 8 × 127 = 32,512. Larger groups widen partial sums every 32 inputs. Vector128 operations reduce maxima and pack quantized values.
 - The layer retains the original group rescaling and floating-point addition order. The caller supplies output spans. There are no per-call buffer rentals or native allocations in Multiply.
@@ -165,7 +212,7 @@ All buffers use row-major order. Pass signed weight codes in [-8, 7] as one sbyt
 
 ## Credits
 
-The recognition architecture, model format and reference implementation come from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr). This independent project is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE.md) for the exact upstream revision and changes.
+[48DESIGN GmbH](https://www.48design.de/) develops the .NET implementation on [GitHub](https://github.com/48design/TinyASR.NET). The recognition architecture, model format and reference implementation come from [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr). This independent project is licensed under [Apache 2.0](LICENSE). See [NOTICE](NOTICE.md) for the exact upstream revision and changes.
 
 ## Audio features
 
