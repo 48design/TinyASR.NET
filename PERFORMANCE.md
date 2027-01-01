@@ -28,6 +28,15 @@ dotnet build TinyASR.NET.slnx -c Release
 taskset -c 3 dotnet cli/bin/Release/net11.0/Transcribe.dll fr-de.tzf --compare ./compare 6 de0.pcm de1.pcm de2.pcm de3.pcm hold0.pcm hold1.pcm hold2.pcm hold3.pcm hold4.pcm hold5.pcm hold6.pcm hold7.pcm
 ```
 
+### Check elapsed times and German WER locally
+
+Add `> paired.tsv` to the comparison command to save raw results. Supply a UTF-8 text file with one German reference transcript per recording in command-line order. The report validates all pairs, checks for transcript changes between rounds, excludes the warm-up and counts edit distances once per clip. Keep the raw output private if the speech is sensitive. The checked-in timing files omit transcripts and support a timing-only report.
+
+```text
+dotnet cli/bin/Release/net11.0/Transcribe.dll --report paired.tsv references.txt
+dotnet cli/bin/Release/net11.0/Transcribe.dll --report results/pooled-speech.tsv
+```
+
 ### Check the public session APIs
 
 The second harness runs Silero VAD, the recording iterator and the live session with adaptive re-decoding and beam width 4. It uses the public Rust APIs. Pass uncompressed weights to Rust. The output columns are path, mode, number of partial events and final text.
@@ -39,6 +48,25 @@ dotnet cli/bin/Release/net11.0/Transcribe.dll fr-de.tzf --sessions silero_vad.on
 ```
 
 On these two samples both implementations produced partial and committed text. For clip 1 both final strings matched their Rust counterparts. For clip 3 the two implementations differed on individual words in both modes. Actual processing times influence when the live session revises text, so event counts can differ. See also the [long recording test](RECORDINGS.md#verification).
+
+## AVX2 fallback
+
+This separate check uses the four original clips from speaker 4705 (59.43 seconds, 112 words) on logical CPU 4 of the same host. Both runtimes were limited to AVX2 and FMA. The Rust executable receives TINYASR_X86 through the parent process. The C# tests confirmed that AVX-512 and AVX-VNNI were unavailable with this setting on this host. These are software feature limits on a virtual machine with AVX-512, so a physical AVX2-only processor may behave differently.
+
+| C# build and raw measurements | Rounds | C# / Rust offline time | Relative throughput | C# / Rust streaming time | Relative throughput |
+|---|---:|---:|---:|---:|---:|
+| [Packed float projections](results/avx2-before.tsv) | 3 | 14.864 / 11.307 s | 0.761× | 14.437 / 10.776 s | 0.746× |
+| [Add packed INT8](results/avx2-int8.tsv) | 3 | 7.773 / 9.215 s | 1.186× | 7.935 / 9.510 s | 1.198× |
+| [Add 4-row attention](results/avx2-attention.tsv) | 5 | 16.149 / 14.066 s | 0.871× | 15.799 / 14.828 s | 0.939× |
+| [Add channel filters](results/avx2-filters.tsv) | 6 | 15.059 / 17.525 s | 1.164× | 15.594 / 17.255 s | 1.107× |
+
+The final build won four of six offline rounds and five of six streaming rounds. Its median round took 2.318 s offline and 2.527 s streaming, compared with 2.695 s and 2.895 s in Rust. Each engine returned the same transcripts throughout these four experiments. Offline word errors were 14 for C# and 13 for Rust out of 112 reference words. Streaming errors were 17 for C# and 18 for Rust.
+
+Each row starts a fresh comparison. Changes in host load affected both engines, so the differences between rows cannot be attributed solely to the corresponding code change. The optimized INT8 kernel broadcasts four activation bytes at a time and reuses a panel of eight weights across four input rows. The attention kernel uses four rows to keep both halves of each result in registers. Channel filters share input and filter address calculations across four vectors.
+
+```text
+DOTNET_EnableAVX512=0 TINYASR_X86=avx2 taskset -c 4 dotnet cli/bin/Release/net11.0/Transcribe.dll fr-de.tzf --compare ./compare 6 de0.pcm de1.pcm de2.pcm de3.pcm
+```
 
 ## Earlier optimization run
 

@@ -2,6 +2,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using static System.MathF;
 
 namespace TinyAsr;
@@ -266,6 +267,11 @@ internal sealed partial class Encoder
     // One panel of the QK or WV product, with up to 8 rows sharing each load.
     static void Product(ref float x, int stride, ref float panel, int k, ref float y, int width, int rows, bool trim)
     {
+        if (!Avx512F.IsSupported && Avx2.IsSupported && Fma.IsSupported)
+        {
+            Product256(ref x, stride, ref panel, k, ref y, width, rows, trim);
+            return;
+        }
         for (int i = 0; i < rows; i += 8)
         {
             int row = Math.Min(i, rows - 8);
@@ -300,6 +306,55 @@ internal sealed partial class Encoder
             Write(ref Unsafe.Add(ref y, dest + 5 * width), f, trim);
             Write(ref Unsafe.Add(ref y, dest + 6 * width), g, trim);
             Write(ref Unsafe.Add(ref y, dest + 7 * width), h, trim);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void WritePair(ref float result, Vector256<float> lo, Vector256<float> hi, bool trim)
+    {
+        lo.StoreUnsafe(ref result);
+        if (trim) hi.GetLower().StoreUnsafe(ref result, 8);
+        else hi.StoreUnsafe(ref result, 8);
+    }
+
+    // Splitting eight 512-bit accumulators spills registers on AVX2. Four rows
+    // leave room for both halves of the panel and the activation broadcast.
+    static void Product256(ref float x, int stride, ref float panel, int k, ref float y, int width, int rows, bool trim)
+    {
+        for (int i = 0; i < rows; i += 4)
+        {
+            int row = Math.Min(i, rows - 4);
+            ref float r0 = ref Unsafe.Add(ref x, row * stride);
+            ref float r1 = ref Unsafe.Add(ref r0, stride);
+            ref float r2 = ref Unsafe.Add(ref r1, stride);
+            ref float r3 = ref Unsafe.Add(ref r2, stride);
+            var a0 = Vector256<float>.Zero;
+            var a1 = a0; var a2 = a0; var a3 = a0;
+            var b0 = a0; var b1 = a0; var b2 = a0; var b3 = a0;
+            ref float rowData = ref panel;
+            for (nuint j = 0; j < (nuint)k; j++)
+            {
+                var lo = Vector256.LoadUnsafe(ref rowData);
+                var hi = Vector256.LoadUnsafe(ref rowData, 8);
+                rowData = ref Unsafe.Add(ref rowData, 16);
+                var v0 = Vector256.Create(Unsafe.Add(ref r0, j));
+                a0 = Fma.MultiplyAdd(lo, v0, a0);
+                b0 = Fma.MultiplyAdd(hi, v0, b0);
+                var v1 = Vector256.Create(Unsafe.Add(ref r1, j));
+                a1 = Fma.MultiplyAdd(lo, v1, a1);
+                b1 = Fma.MultiplyAdd(hi, v1, b1);
+                var v2 = Vector256.Create(Unsafe.Add(ref r2, j));
+                a2 = Fma.MultiplyAdd(lo, v2, a2);
+                b2 = Fma.MultiplyAdd(hi, v2, b2);
+                var v3 = Vector256.Create(Unsafe.Add(ref r3, j));
+                a3 = Fma.MultiplyAdd(lo, v3, a3);
+                b3 = Fma.MultiplyAdd(hi, v3, b3);
+            }
+            int dest = row * width;
+            WritePair(ref Unsafe.Add(ref y, dest), a0, b0, trim);
+            WritePair(ref Unsafe.Add(ref y, dest + width), a1, b1, trim);
+            WritePair(ref Unsafe.Add(ref y, dest + 2 * width), a2, b2, trim);
+            WritePair(ref Unsafe.Add(ref y, dest + 3 * width), a3, b3, trim);
         }
     }
 }

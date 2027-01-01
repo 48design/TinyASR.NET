@@ -150,20 +150,62 @@ internal sealed partial class Encoder(Weights w, int language, bool live)
         if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported && d % 64 == 0)
             Filters(y, pad, ca, cb, ch, b, scale, d, k, prior);
         else
-        for (int i = 0; i < t; i++)
-            for (int c = 0; c < d; c += Vector<float>.Count)
-            {
-                var s = new Vector<float>(cb, c);
-                var v = new Vector<float>(b, c);
-                var f = Vector<float>.One;
-                for (int j = Math.Max(0, r - i - prior); j <= r; j++) s += new Vector<float>(ca, j * d + c) * new Vector<float>(pad.Data, (i + j - r + prior) * d + c);
-                for (int j = Math.Max(0, r - i); j < Math.Min(k, t + r - i); j++) v += new Vector<float>(ch, j * d + c) * new Vector<float>(pad.Data, (i + j - r + prior) * d + c);
-                if (i < k) f += new Vector<float>(scale, i * d + c);
-                if (i >= t - k) f += new Vector<float>(scale, (2 * k + i - t) * d + c);
-                (s + v * f).CopyTo(y.Data, i * d + c);
-            }
+            FilterChannels(y, pad, ca, cb, ch, b, scale, d, k, prior);
         w.Return(pad);
         Residual(p, x, Swoosh(y, true));
+    }
+
+    static void FilterChannels(Tensor y, Tensor pad, float[] ca, float[] cb, float[] ch,
+        float[] bias, float[] scale, int d, int k, int prior)
+    {
+        int r = k / 2, t = y.Length / d, width = Vector<float>.Count;
+        for (int i = 0; i < t; i++)
+        {
+            int causal = Math.Max(0, r - i - prior), begin = Math.Max(0, r - i), end = Math.Min(k, t + r - i);
+            for (int c = 0; c < d; c += 4 * width)
+            {
+                var a0 = Vector.LoadUnsafe(ref cb[c]);
+                var a1 = Vector.LoadUnsafe(ref cb[c + width]);
+                var a2 = Vector.LoadUnsafe(ref cb[c + 2 * width]);
+                var a3 = Vector.LoadUnsafe(ref cb[c + 3 * width]);
+                var b0 = Vector.LoadUnsafe(ref bias[c]);
+                var b1 = Vector.LoadUnsafe(ref bias[c + width]);
+                var b2 = Vector.LoadUnsafe(ref bias[c + 2 * width]);
+                var b3 = Vector.LoadUnsafe(ref bias[c + 3 * width]);
+                int offset = (i - r + prior) * d + c;
+                for (int j = causal; j <= r; j++)
+                {
+                    ref float input = ref pad[offset + j * d];
+                    ref float filter = ref ca[c + j * d];
+                    a0 += Vector.LoadUnsafe(ref input) * Vector.LoadUnsafe(ref filter);
+                    a1 += Vector.LoadUnsafe(ref input, (nuint)(width)) * Vector.LoadUnsafe(ref filter, (nuint)(width));
+                    a2 += Vector.LoadUnsafe(ref input, (nuint)(2 * width)) * Vector.LoadUnsafe(ref filter, (nuint)(2 * width));
+                    a3 += Vector.LoadUnsafe(ref input, (nuint)(3 * width)) * Vector.LoadUnsafe(ref filter, (nuint)(3 * width));
+                }
+                for (int j = begin; j < end; j++)
+                {
+                    ref float input = ref pad[offset + j * d];
+                    ref float filter = ref ch[c + j * d];
+                    b0 += Vector.LoadUnsafe(ref input) * Vector.LoadUnsafe(ref filter);
+                    b1 += Vector.LoadUnsafe(ref input, (nuint)(width)) * Vector.LoadUnsafe(ref filter, (nuint)(width));
+                    b2 += Vector.LoadUnsafe(ref input, (nuint)(2 * width)) * Vector.LoadUnsafe(ref filter, (nuint)(2 * width));
+                    b3 += Vector.LoadUnsafe(ref input, (nuint)(3 * width)) * Vector.LoadUnsafe(ref filter, (nuint)(3 * width));
+                }
+                int dest = i * d + c;
+                (a0 + b0 * ChannelFactor(scale, d, k, i, t, c)).StoreUnsafe(ref y[dest]);
+                (a1 + b1 * ChannelFactor(scale, d, k, i, t, c + width)).StoreUnsafe(ref y[dest + width]);
+                (a2 + b2 * ChannelFactor(scale, d, k, i, t, c + 2 * width)).StoreUnsafe(ref y[dest + 2 * width]);
+                (a3 + b3 * ChannelFactor(scale, d, k, i, t, c + 3 * width)).StoreUnsafe(ref y[dest + 3 * width]);
+            }
+        }
+    }
+
+    static Vector<float> ChannelFactor(float[] scale, int d, int k, int i, int t, int c)
+    {
+        var f = Vector<float>.One;
+        if (i < k) f += Vector.LoadUnsafe(ref scale[i * d + c]);
+        if (i >= t - k) f += Vector.LoadUnsafe(ref scale[(2 * k + i - t) * d + c]);
+        return f;
     }
 
     static void Filters(Tensor y, Tensor pad, float[] ca, float[] cb, float[] ch,

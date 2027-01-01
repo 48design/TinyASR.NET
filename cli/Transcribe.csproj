@@ -3,6 +3,7 @@
   <TargetFramework>net11.0</TargetFramework>
   <OutputType>Exe</OutputType>
   <ImplicitUsings>enable</ImplicitUsings>
+  <Nullable>enable</Nullable>
   <TieredCompilation>false</TieredCompilation>
  </PropertyGroup>
  <ItemGroup><ProjectReference Include="../recognition/TinyAsr.csproj"/></ItemGroup>

@@ -3,6 +3,19 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 if (args.Length < 2) { Console.Error.WriteLine("Transcribe fr-de.tzf[.gz] audio.f32 ..."); return 1; }
+if (args[0] == "--report")
+{
+    try
+    {
+        SpeechReport.Print(args[1], args.Length > 2 ? args[2] : null);
+        return 0;
+    }
+    catch (Exception ex) when (ex is IOException or InvalidDataException or FormatException or OverflowException or UnauthorizedAccessException)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return 1;
+    }
+}
 using var recognizer = new Recognizer(args[0], Environment.GetEnvironmentVariable("TINYASR_LANGUAGE") ?? "de");
 if (args[1] == "--sessions")
 {

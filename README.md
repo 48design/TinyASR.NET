@@ -6,7 +6,7 @@ Run Zipformer or Zapformer speech recognition on the CPU, stream microphone samp
 
 [German speech performance](PERFORMANCE.md) · [Live sessions](LIVE.md) · [Long recordings](RECORDINGS.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
 
-In six paired rounds on **12 German recordings from nine speakers**, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. See [measurements and limitations](PERFORMANCE.md).
+In six paired rounds on **12 German recordings from nine speakers**, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. A separate [AVX2 fallback check](PERFORMANCE.md#avx2-fallback) on four of those clips reached 1.164× offline and 1.107× streaming. See [measurements and limitations](PERFORMANCE.md).
 
 ## Choose an API
 

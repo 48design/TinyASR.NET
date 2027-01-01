@@ -28,7 +28,15 @@ internal sealed class Int8Projection
                     reordered[j * k + i] = weights[j * k + i % (k / 9) * 9 + i / (k / 9)];
             weights = reordered;
         }
-        if (!AvxVnni.V512.IsSupported) { panels = weights; return; }
+        if (!AvxVnni.V512.IsSupported)
+        {
+            if (!Avx2.IsSupported) { panels = weights; return; }
+            panels = new byte[weights.Length];
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < k; i++)
+                    panels[(j & ~7) * k + i / 4 * 32 + j % 8 * 4 + i % 4] = weights[j * k + i];
+            return;
+        }
         panels = new byte[weights.Length];
         for (int j = 0; j < n; j++)
             for (int i = 0; i < k; i++)
@@ -72,7 +80,12 @@ internal sealed class Int8Projection
     {
         if (x.Length % k != 0 || y.Length != (long)x.Length / k * n || bias is not null && bias.Length < n)
             throw new InvalidDataException("Invalid INT8 projection buffers");
-        if (!AvxVnni.V512.IsSupported) { Portable(x, y, bias); return; }
+        if (!AvxVnni.V512.IsSupported)
+        {
+            if (Avx2.IsSupported) Run256(x, y, bias);
+            else Portable(x, y, bias);
+            return;
+        }
         int width = k, stride = n, size = width / 4, rows = x.Length / width;
         Span<int> codes = stackalloc int[size * 6];
         Span<float> scale = stackalloc float[6];
@@ -129,6 +142,89 @@ internal sealed class Int8Projection
         }
     }
 
+    static float Quantize256(ref float x, ref int dst, int width)
+    {
+        var mx = Vector256<float>.Zero;
+        for (int j = 0; j < width; j += 8)
+            mx = Avx.Max(Vector256.Abs(Vector256.LoadUnsafe(ref x, (nuint)j)), mx);
+        var pair = Sse.Max(mx.GetLower(), mx.GetUpper());
+        pair = Sse.Max(pair, Sse.Shuffle(pair, pair, 0x4e));
+        float max = Sse.MaxScalar(pair, Sse.Shuffle(pair, pair, 0xb1)).ToScalar();
+        var inv = Vector256.Create(max == 0 ? 0f : 127f / max);
+        for (int j = 0; j < width; j += 8)
+        {
+            var r = Vector256.LoadUnsafe(ref x, (nuint)j) * inv;
+            var t = Avx.ConvertToVector256Int32WithTruncation(r + Vector256.CopySign(Vector256.Create(.5f), r));
+            var words = Sse2.PackSignedSaturate(t.GetLower(), t.GetUpper());
+            Sse2.PackSignedSaturate(words, words).AsInt32().GetLower().StoreUnsafe(ref dst, (nuint)(j / 4));
+        }
+        return max / 127;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static Vector256<int> Dot256(Vector256<int> sum, Vector256<sbyte> w, int codes)
+    {
+        // Transfer weight signs to activations. The largest adjacent pair is 2 * 128 * 127.
+        var activation = Avx2.Sign(Vector256.Create(codes).AsSByte(), w);
+        if (AvxVnni.IsSupported)
+            return AvxVnni.MultiplyWideningAndAdd(sum, Avx2.Abs(w), activation);
+        var pairs = Avx2.MultiplyAddAdjacent(Avx2.Abs(w), activation);
+        return sum + Avx2.MultiplyAddAdjacent(pairs, Vector256<short>.One);
+    }
+
+    void Run256(Span<float> input, Span<float> output, float[]? bias)
+    {
+        int width = k, stride = n, size = width / 4, rows = input.Length / width;
+        Span<int> codes = stackalloc int[size * 4];
+        Span<float> factors = stackalloc float[4];
+        ref int a = ref MemoryMarshal.GetReference(codes);
+        int i = 0;
+        for (; i <= rows - 4; i += 4)
+        {
+            for (int r = 0; r < 4; r++)
+                factors[r] = Quantize256(ref input[(i + r) * width], ref codes[r * size], width);
+            for (int j = 0; j < stride; j += 8)
+            {
+                var s0 = Vector256<int>.Zero;
+                var s1 = s0; var s2 = s0; var s3 = s0;
+                ref byte panel = ref panels[j * width];
+                for (int p = 0; p < size; p++)
+                {
+                    var weights = Vector256.LoadUnsafe(ref panel, (nuint)(p * 32)).AsSByte();
+                    s0 = Dot256(s0, weights, Unsafe.Add(ref a, p));
+                    s1 = Dot256(s1, weights, Unsafe.Add(ref a, p + size));
+                    s2 = Dot256(s2, weights, Unsafe.Add(ref a, p + 2 * size));
+                    s3 = Dot256(s3, weights, Unsafe.Add(ref a, p + 3 * size));
+                }
+                var coeff = Vector256.LoadUnsafe(ref scales[j]);
+                var b = bias is null ? default : Vector256.LoadUnsafe(ref bias[j]);
+                int dst = i * stride + j;
+                (Vector256.ConvertToSingle(s0) * (coeff * factors[0]) + b).StoreUnsafe(ref output[dst]);
+                (Vector256.ConvertToSingle(s1) * (coeff * factors[1]) + b).StoreUnsafe(ref output[dst + stride]);
+                (Vector256.ConvertToSingle(s2) * (coeff * factors[2]) + b).StoreUnsafe(ref output[dst + 2 * stride]);
+                (Vector256.ConvertToSingle(s3) * (coeff * factors[3]) + b).StoreUnsafe(ref output[dst + 3 * stride]);
+            }
+        }
+        for (; i < rows; i++)
+        {
+            float factor = Quantize256(ref input[i * width], ref a, width);
+            for (int j = 0; j < stride; j += 8)
+            {
+                var lo = Vector256<int>.Zero;
+                var hi = lo;
+                ref byte panel = ref panels[j * width];
+                for (int p = 0; p < size; p += 2)
+                {
+                    lo = Dot256(lo, Vector256.LoadUnsafe(ref panel, (nuint)(p * 32)).AsSByte(), Unsafe.Add(ref a, p));
+                    hi = Dot256(hi, Vector256.LoadUnsafe(ref panel, (nuint)(p * 32 + 32)).AsSByte(), Unsafe.Add(ref a, p + 1));
+                }
+                var value = Vector256.ConvertToSingle(lo + hi) * (Vector256.LoadUnsafe(ref scales[j]) * factor);
+                if (bias != null) value += Vector256.LoadUnsafe(ref bias[j]);
+                value.StoreUnsafe(ref output[i * stride + j]);
+            }
+        }
+    }
+
     void Portable(Span<float> x, Span<float> y, float[]? bias)
     {
         Span<sbyte> codes = stackalloc sbyte[k];
@@ -146,19 +242,6 @@ internal sealed class Int8Projection
             for (int j = 0; j < n; j++)
             {
                 int dot = 0, p = 0;
-                if (Avx2.IsSupported)
-                {
-                    var acc = Vector256<int>.Zero;
-                    for (; p <= k - 32; p += 32)
-                    {
-                        var weight = Vector256.LoadUnsafe(ref panels[j * k + p]).AsSByte();
-                        var activation = Vector256.LoadUnsafe(ref codes[p]);
-                        // |weight| <= 128 and |activation| <= 127, so adjacent pairs fit in int16.
-                        var pairs = Avx2.MultiplyAddAdjacent(Avx2.Abs(weight), Avx2.Sign(activation, weight));
-                        acc += Avx2.MultiplyAddAdjacent(pairs, Vector256<short>.One);
-                    }
-                    dot = Vector256.Sum(acc);
-                }
                 for (; p < k; p++) dot += codes[p] * (sbyte)panels[j * k + p];
                 y[i * n + j] = dot * (scales[j] * (max / 127)) + (bias?[j] ?? 0);
             }

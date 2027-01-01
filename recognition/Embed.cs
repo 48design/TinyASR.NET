@@ -91,13 +91,28 @@ internal sealed partial class Encoder
                     s7.StoreUnsafe(ref output, 112);
                     continue;
                 }
-                for (int c = 0; c < 128; c += Vector<float>.Count)
+                int width = Vector<float>.Count;
+                for (int c = 0; c < 128; c += 4 * width)
                 {
-                    var s = new Vector<float>(bias, c);
+                    var s0 = new Vector<float>(bias, c);
+                    var s1 = new Vector<float>(bias, c + width);
+                    var s2 = new Vector<float>(bias, c + 2 * width);
+                    var s3 = new Vector<float>(bias, c + 3 * width);
                     for (int a = 0; a < 7; a++)
                         for (int b = Math.Max(0, 3 - j); b < Math.Min(7, 22 - j); b++)
-                            s += new Vector<float>(dw, (a * 7 + b) * 128 + c) * new Vector<float>(padded, (i + a) * row + (j + b - 3) * 128 + c);
-                    s.CopyTo(y, i * row + j * 128 + c);
+                        {
+                            ref float filter = ref dw[(a * 7 + b) * 128 + c];
+                            ref float input = ref padded[(i + a) * row + (j + b - 3) * 128 + c];
+                            s0 += Vector.LoadUnsafe(ref filter) * Vector.LoadUnsafe(ref input);
+                            s1 += Vector.LoadUnsafe(ref filter, (nuint)width) * Vector.LoadUnsafe(ref input, (nuint)width);
+                            s2 += Vector.LoadUnsafe(ref filter, (nuint)(2 * width)) * Vector.LoadUnsafe(ref input, (nuint)(2 * width));
+                            s3 += Vector.LoadUnsafe(ref filter, (nuint)(3 * width)) * Vector.LoadUnsafe(ref input, (nuint)(3 * width));
+                        }
+                    int offset = i * row + j * 128 + c;
+                    s0.CopyTo(y, offset);
+                    s1.CopyTo(y, offset + width);
+                    s2.CopyTo(y, offset + 2 * width);
+                    s3.CopyTo(y, offset + 3 * width);
                 }
             }
     }
