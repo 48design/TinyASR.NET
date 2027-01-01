@@ -19,8 +19,10 @@ internal sealed partial class Weights : IDisposable
     readonly Dictionary<int, Int4Workspace> buffers = [];
     internal float[] this[string name] => values[name];
 
-    internal Weights(string path)
+    internal Weights(string path, int threads = 1)
     {
+        if (threads is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(threads));
+        maxThreads = threads;
         using var file = File.OpenRead(path);
         using Stream source = path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) ? new GZipStream(file, CompressionMode.Decompress) : file;
         using var r = new BinaryReader(source);
@@ -30,16 +32,32 @@ internal sealed partial class Weights : IDisposable
         string Name() { int n = r.ReadUInt16(); pos += 2 + n; return Encoding.UTF8.GetString(r.ReadBytes(n)); }
         void Align() { while (pos % 4 != 0) Byte(); }
         int Count(int max) { int n = Num(); return (uint)n <= max ? n : throw new InvalidDataException("Invalid count"); }
-        if (Num() != 0x35465a54) throw new NotSupportedException("Expected TZF5");
+        int magic = Num();
+        if ((magic & 0xFFFFFF) != 0x465a54 || (magic >> 24) is < '1' or > '7')
+            throw new NotSupportedException("Expected TZF1 through TZF7.");
+        int version = (magic >> 24) - '0';
         for (int i = Count(4096); i > 0; i--) Config.Add(Name(), Num());
-        for (int i = Count(4096); i > 0; i--) Text.Add(Name(), Name());
-        if (Text.GetValueOrDefault("lang.0") != "fr" || Text.GetValueOrDefault("lang.1") != "de" ||
-            Config["lang_size"] != 1024 || Config["shared"] != 32 || Config["n_stacks"] != 6 || Config["chunk"] != 32 || Config["decoder_dim"] != 512)
-            throw new NotSupportedException("Expected the fr-de Zipformer architecture");
+        if (version >= 3)
+            for (int i = Count(4096); i > 0; i--) Text.Add(Name(), Name());
+        if (Chunk is not (16 or 32) || Left is < 0 or > 1024 || Left % Chunk != 0 ||
+            Config["context"] is < 1 or > 16 || Config.GetValueOrDefault("dec_conv2_k") is < 0 or > 16 ||
+            Config.GetValueOrDefault("dec_conv2_k") > Config["context"])
+            throw new NotSupportedException("Unsupported chunk or decoder context.");
+        if (!IsZap)
+        {
+            int[] dimensions = [192, 256, 384, 512, 384, 256];
+            if (Config["n_stacks"] != 6 || Config["decoder_dim"] != 512 || Config["joiner_dim"] != 512 ||
+                Config["pos_dim"] != 48 || Config["context"] != 2)
+                throw new NotSupportedException("Unsupported Zipformer dimensions.");
+            for (int stack = 0; stack < 6; stack++)
+                if (Config["encoder_dim." + stack] != dimensions[stack] || Config["query_head_dim." + stack] != 32 ||
+                    Config["pos_head_dim." + stack] != 4 || Config["value_head_dim." + stack] != 12)
+                    throw new NotSupportedException("Unsupported Zipformer stack.");
+        }
         for (int i = Count(20000); i > 0; i--)
         {
             string key = Name();
-            int type = Byte(), rank = Byte(), n = rank > 0 ? Count(65536) : 1, k = 1;
+            int type = version == 1 ? 0 : Byte(), rank = Byte(), n = rank > 0 ? Count(65536) : 1, k = 1;
             for (int j = 1; j < rank; j++) k = checked(k * Count(65536));
             if (n == 0 || k == 0 || (long)n * k > 32000000) throw new InvalidDataException();
             shapes.Add(key, (n, k));
@@ -48,7 +66,7 @@ internal sealed partial class Weights : IDisposable
                 Align();
                 float[] a = new float[n * k];
                 for (int j = 0; j < a.Length; j++) a[j] = BitConverter.Int32BitsToSingle(Num());
-                values.Add(key, a);
+                StoreFloat(key, n, k, a);
                 continue;
             }
             int bits = Byte(), g = Count(65536), half = Byte();
@@ -72,7 +90,7 @@ internal sealed partial class Weights : IDisposable
                 int8.Add(key, new(bytes, scales, k, key is "encoder_embed.conv.7.weight" or "encoder_embed.conv.4.weight"));
                 continue;
             }
-            if (rank == 2 && bits == 4 && g == 64 && k == stride && key.StartsWith("encoder.") && key.EndsWith(".weight"))
+            if (rank == 2 && bits == 4 && g == 64 && k == stride && !key.EndsWith(".proj.weight") && !key.EndsWith(".rel_pos.weight") && (key.StartsWith("encoder.") || key.StartsWith("eou_head.")) && key.EndsWith(".weight"))
             {
                 var codes = new sbyte[k * n];
                 for (int j = 0; j < codes.Length; j++) codes[j] = Code(j);
@@ -83,35 +101,48 @@ internal sealed partial class Weights : IDisposable
             {
                 float[] a = new float[n * k];
                 for (int j = 0; j < n; j++)
-                    for (int c = 0; c < k; c++) a[j * k + (key switch
-                        {
-                            "encoder_embed.out.weight" => c % 19 * 128 + c / 19,
-                            "encoder_embed.conv.4.weight" or "encoder_embed.conv.7.weight" => c % 9 * (k / 9) + c / 9,
-                            _ => c
-                        })] = Code(j * stride + c) * scales[j * ng + c / g];
-                if (key.EndsWith(".chunkwise_conv_scale"))
-                {
-                    int channels = Config["encoder_dim." + key.Split('.')[2]], taps = k / channels;
-                    float[] scalesByTap = new float[a.Length];
-                    for (int j = 0; j < a.Length; j++) scalesByTap[j / k * k + j % taps * channels + j % k / taps] = a[j];
-                    a = scalesByTap;
-                }
-                if (key.EndsWith("_conv.weight") && key.Contains("depthwise_conv"))
-                {
-                    float[] transposed = new float[a.Length];
-                    for (int j = 0; j < n; j++)
-                        for (int c = 0; c < k; c++) transposed[c * n + j] = a[j * k + c];
-                    a = transposed;
-                }
-                if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported && n % 16 == 0 &&
-                    (key.EndsWith(".out_proj.weight") || key.EndsWith(".linear_pos.weight") ||
-                    key is "encoder_embed.out.weight" or "joiner.output_linear.weight" or "encoder_embed.conv.4.weight"))
-                    panels.Add(key, new(a, n, k));
-                else values.Add(key, a);
+                    for (int c = 0; c < k; c++)
+                        a[j * k + c] = Code(j * stride + c) * scales[j * ng + c / g];
+                StoreFloat(key, n, k, a);
             }
         }
         Pieces = new string[Count(65536)];
         for (int i = 0; i < Pieces.Length; i++) Pieces[i] = Name();
+        ConfigureLanguages();
+    }
+
+    void StoreFloat(string key, int n, int k, float[] data)
+    {
+        if (!IsZap)
+        {
+            if (key == "encoder_embed.out.weight") TransposeBlocks(19);
+            else if (key is "encoder_embed.conv.4.weight" or "encoder_embed.conv.7.weight") TransposeBlocks(9);
+            else if (key.EndsWith(".chunkwise_conv_scale"))
+                TransposeBlocks(k / Config["encoder_dim." + key.Split('.')[2]]);
+            else if (key.EndsWith("_conv.weight") && key.Contains("depthwise_conv"))
+            {
+                var transposed = new float[data.Length];
+                for (int j = 0; j < n; j++)
+                    for (int c = 0; c < k; c++) transposed[c * n + j] = data[j * k + c];
+                data = transposed;
+            }
+        }
+        bool front = IsZap && key.EndsWith(".weight") &&
+            (key.StartsWith("encoder_embed.conv.") || key.StartsWith("encoder_embed.convnext.pointwise_conv"));
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported && n % 16 == 0 &&
+            (front || key.EndsWith(".out_proj.weight") || key.EndsWith(".linear_pos.weight") ||
+            key is "encoder_embed.out.weight" or "joiner.output_linear.weight" or "encoder_embed.conv.4.weight"))
+            panels.Add(key, new(data, n, k));
+        else values.Add(key, data);
+
+        void TransposeBlocks(int taps)
+        {
+            if (taps <= 0 || k % taps != 0) throw new InvalidDataException(key);
+            var result = new float[data.Length];
+            for (int i = 0; i < data.Length; i++)
+                result[i / k * k + i % taps * (k / taps) + i % k / taps] = data[i];
+            data = result;
+        }
     }
 
     internal static float Dot(float[] x, int a, float[] w, int b, int k)
@@ -148,8 +179,13 @@ internal sealed partial class Weights : IDisposable
         float[] y = Rent(checked(m * n));
         var bias = layer.Bias;
         if (layer.Int8 is { } quantized) quantized.Run(x, y, bias);
-        else if (layer.Int4 is { } matrix) matrix.Multiply(x, bias, y, buffers[k]);
-        else if (layer.Float is { } fp) fp.Run(x, y, bias, language);
+        else if (layer.Int4 is { } matrix)
+        {
+            if (maxThreads > 1 && m >= 64 && (long)m * k * n >= 4_194_304)
+                MultiplyRows(matrix, x, bias, y, m, n, k);
+            else matrix.Multiply(x, bias, y, buffers[k]);
+        }
+        else if (layer.Float is { } fp) fp.Run(x, y, bias, ExclusiveBlocks ? language : -1);
         else
         {
             var w = layer.Original!;
@@ -163,6 +199,9 @@ internal sealed partial class Weights : IDisposable
     {
         attention = [];
         inputGates.Clear();
+        foreach (var team in workers.Values) foreach (var scratch in team) scratch.Dispose();
+        workers.Clear();
+        embedding.Clear();
         streaming.Clear();
         offline.Clear();
         foreach (var m in packed.Values) m.Dispose();

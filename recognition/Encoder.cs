@@ -245,7 +245,7 @@ internal sealed partial class Encoder(Weights w, int language, bool live)
             dim = d;
             x = ds == 1 ? orig : Down(orig, d, p + "downsample.bias");
             int m = x.Length / d;
-            left = live ? 128 / ds : 0;
+            left = live ? w.Left / ds : 0;
             int l = Math.Min(left, processed / ds);
             var pe = Positions(m, l);
             for (int j = 0; j < w.Config["num_encoder_layers." + s]; j++)

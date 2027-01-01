@@ -1,9 +1,10 @@
 // C# adaptation of TinyASR under Apache-2.0. See NOTICE.md for source and changes.
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
 namespace TinyAsr.Int4;
 
-public enum Kernel { Auto, Scalar, Avx2, AvxVnni, Avx512 }
+public enum Kernel { Auto, Scalar, Avx2, AvxVnni, Avx512, Vector128 }
 
 /// <summary>Immutable INT4 weights. Inputs and outputs are contiguous row-major matrices.</summary>
 public sealed unsafe partial class Int4Matrix : IDisposable
@@ -29,11 +30,12 @@ public sealed unsafe partial class Int4Matrix : IDisposable
         Kernel = kernel switch
         {
             Kernel.Auto => wide ? Kernel.Avx512 : vnni ? Kernel.AvxVnni :
-                Avx2.IsSupported ? Kernel.Avx2 : Kernel.Scalar,
+                Avx2.IsSupported ? Kernel.Avx2 : Vector128.IsHardwareAccelerated ? Kernel.Vector128 : Kernel.Scalar,
+            Kernel.Vector128 when !Vector128.IsHardwareAccelerated => throw new PlatformNotSupportedException("128-bit SIMD required."),
             Kernel.Avx512 when !wide => throw new PlatformNotSupportedException("AVX-512 VNNI required."),
             Kernel.AvxVnni when !vnni => throw new PlatformNotSupportedException("AVX-VNNI required."),
             Kernel.Avx2 when !Avx2.IsSupported => throw new PlatformNotSupportedException("AVX2 required."),
-            Kernel.Scalar or Kernel.Avx2 or Kernel.AvxVnni or Kernel.Avx512 => kernel,
+            Kernel.Scalar or Kernel.Vector128 or Kernel.Avx2 or Kernel.AvxVnni or Kernel.Avx512 => kernel,
             _ => throw new ArgumentOutOfRangeException(nameof(kernel))
         };
         (this.n, this.k, this.group, groups) = (n, k, group, k / group);

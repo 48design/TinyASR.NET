@@ -1,5 +1,6 @@
 // Adapted from TinyASR vad.rs and onnx.rs, Apache-2.0.
 using System.Text;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using static System.MathF;
 
@@ -16,7 +17,7 @@ public sealed class SpeechDetector
     public SpeechDetector(string path)
     {
         var tensors = new Dictionary<string, float[]>();
-        foreach (var graph in Fields(File.ReadAllBytes(path), 7)) ReadGraph(graph, 0, tensors);
+        foreach (var graph in Fields(ReadModel(path), 7)) ReadGraph(graph, 0, tensors);
         string prefix = tensors.ContainsKey("16k/stft.forward_basis_buffer") ? "16k/" : "If_0_then_branch__Inline_0__";
         float[] Get(string key, int length) => tensors.TryGetValue(prefix + key, out var a) && a.Length == length ? a : throw new InvalidDataException(key);
         basis = Get("stft.forward_basis_buffer", 258 * 256);
@@ -33,6 +34,16 @@ public sealed class SpeechDetector
         output = Get("decoder.decoder.2.weight", 128);
         outputBias = Get("decoder.decoder.2.bias", 1)[0];
     }
+    static byte[] ReadModel(string path)
+    {
+        if (!path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)) return File.ReadAllBytes(path);
+        using var source = File.OpenRead(path);
+        using var decompressor = new GZipStream(source, CompressionMode.Decompress);
+        using var memory = new MemoryStream();
+        decompressor.CopyTo(memory);
+        return memory.ToArray();
+    }
+
     static IEnumerable<ReadOnlyMemory<byte>> Fields(ReadOnlyMemory<byte> data, int field)
     {
         int p = 0;

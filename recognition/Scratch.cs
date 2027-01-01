@@ -11,7 +11,7 @@ internal sealed partial class Weights
         internal void Clear() { Idle.Clear(); Retained = 0; }
     }
 
-    readonly Storage streaming = new(), offline = new();
+    readonly Storage streaming = new(), offline = new(), embedding = new();
     Storage? current;
     float[] attention = [];
     readonly Dictionary<int, float[]> inputGates = [];
@@ -37,6 +37,8 @@ internal sealed partial class Weights
         }
         return gates;
     }
+
+    internal void UseEmbeddingPool(bool active) => current = active ? embedding : offline;
 
     int previousFrames;
 
@@ -69,7 +71,8 @@ internal sealed partial class Weights
     internal void Return(float[] buffer)
     {
         if (buffer.Length == 0 || buffer.Length > Capacity) return;
-        if (buffer.Length > Capacity - retained)
+        int limit = current == embedding ? Capacity / 2 : Capacity;
+        if (buffer.Length > limit - retained)
         {
             // Evict old tensor shapes once the current layer needs the space.
             foreach (var (size, buffers) in idle)
@@ -77,9 +80,9 @@ internal sealed partial class Weights
                 if (size < 8192) continue;
                 retained -= size * buffers.Count;
                 buffers.Clear();
-                if (retained + buffer.Length <= Capacity * 3 / 4) break;
+                if (retained + buffer.Length <= limit * 3 / 4) break;
             }
-            if (buffer.Length > Capacity - retained) return;
+            if (buffer.Length > limit - retained) return;
         }
         if (!idle.TryGetValue(buffer.Length, out var stack)) idle[buffer.Length] = stack = new();
         if (stack.Count >= 6) return;

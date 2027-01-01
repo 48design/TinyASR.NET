@@ -40,7 +40,7 @@ public sealed class Conversation
             audio.AddRange(block.AsSpan());
             if (session == null)
             {
-                if (p < .5f)
+                if (p < model.VadOn)
                 {
                     if (audio.Count > 5120) audio.RemoveRange(0, 512);
                     continue;
@@ -49,15 +49,21 @@ public sealed class Conversation
                 session.Push(CollectionsMarshal.AsSpan(audio));
             }
             else session.Push(block);
-            quiet = p < .35f ? quiet + 1 : 0;
-            if (quiet >= 16 || audio.Count >= 320000) Commit(commits ??= []);
+            quiet = p <= model.VadOff ? quiet + 1 : 0;
+            if (audio.Count >= 320000 || quiet >= (model.HasTurnHead ? 94 : 16))
+                Commit(commits ??= []);
+            else if (model.HasTurnHead && quiet >= 8 && (quiet - 8) % 15 == 0)
+            {
+                var (text, probability) = model.TranscribeTurn(CollectionsMarshal.AsSpan(audio));
+                if (probability > .5f) Commit(commits ??= [], beam == 1 ? text : null);
+            }
         }
         return commits ?? (IReadOnlyList<Segment>)Array.Empty<Segment>();
     }
 
-    void Commit(List<Segment> result)
+    void Commit(List<Segment> result, string? greedy = null)
     {
-        string text = model.Transcribe(CollectionsMarshal.AsSpan(audio), beam);
+        string text = greedy ?? model.Transcribe(CollectionsMarshal.AsSpan(audio), beam);
         if (text.Length > 0) result.Add(new(TimeSpan.FromSeconds((samples - audio.Count) / 16000d), TimeSpan.FromSeconds(samples / 16000d), text));
         session = null; quiet = 0; audio.Clear();
     }

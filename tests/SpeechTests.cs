@@ -46,10 +46,16 @@ internal static class SpeechTests
             float a = detector.Probability(new float[512]);
             detector.Reset();
             if (!(a < .5f) || detector.Probability(new float[512]) != a) throw new Exception("Invalid VAD reset");
+            var recording = new float[pcm.Length + 32 * 16000];
+            pcm.CopyTo(recording, 0);
+            var file = model.TranscribeRecording(recording, detector).ToArray();
+            if (file.Length == 0 || file[^1].End > TimeSpan.FromSeconds(pcm.Length / 16000d + 4))
+                throw new Exception("Invalid offline segmentation");
             var conversation = new Conversation(model, args[2]);
             var segments = conversation.Push(pcm).Concat(conversation.Finish()).ToArray();
             if (segments.Length == 0 || conversation.Finish().Count != 0) throw new Exception("Invalid segments");
         }
+        if (args.Length > 3) ModelTests.Run(args[3], pcm, offline);
         Console.WriteLine("Offline, intermediate streaming text, packet invariance and flush passed.");
     }
 }

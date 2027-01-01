@@ -3,11 +3,13 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 if (args.Length < 2) { Console.Error.WriteLine("Transcribe fr-de.tzf[.gz] audio.f32 ..."); return 1; }
-using var recognizer = new Recognizer(args[0]);
+using var recognizer = new Recognizer(args[0], Environment.GetEnvironmentVariable("TINYASR_LANGUAGE") ?? "de");
 if (args[1] == "--compare")
 {
     if (args.Length < 5 || !int.TryParse(args[3], out int rounds) || rounds < 1)
         throw new ArgumentException("Expected uncompressed model, --compare, Rust executable, round count and recording(s).");
+    if (recognizer.Languages.Count < 2 || recognizer.Languages[1] != (Environment.GetEnvironmentVariable("TINYASR_LANGUAGE") ?? "de"))
+        throw new ArgumentException("The Rust reference requires language index 1.");
     Compare(recognizer, args[0], args[2], rounds, args[4..]);
     return 0;
 }

@@ -2,9 +2,11 @@
 
 An independent C# port of [TinyASR by dkaraush](https://github.com/dkaraush/tinyasr), developed by [48design](https://github.com/48design) for local speech recognition on .NET 11.
 
-**Preview for the French/German TZF5 model.** Transcribe short recordings, receive text while speaking or run a second pass after a pause. The recognizer, Zipformer encoder, LSTM/TDT decoder and optional Silero VAD run in C# without a Rust library, ONNX Runtime or cloud service.
+Run Zipformer or Zapformer speech recognition on the CPU, stream microphone samples or transcribe a recording. The .NET 11 runtime path is written in C# and needs no Rust binary, ONNX Runtime or cloud service. Models are downloaded separately.
 
-[German speech comparison](SPEECH.md) · [Supported features and remaining differences](#compatibility) · [Kernel results](RESULTS.md)
+[German speech performance](PERFORMANCE.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
+
+The paired German benchmark covers 12 recordings by nine speakers. Aggregate C# throughput exceeded the Rust reference in both modes on a shared AVX-512 server. Individual runs varied widely, and the original four clips had a slower C# offline median. See the [full measurements](PERFORMANCE.md) before extrapolating to other machines or models.
 
 ## Recognize German speech
 
@@ -29,18 +31,18 @@ static string Recognize(string modelPath, IEnumerable<float[]> microphoneBlocks)
 }
 ```
 
-The live encoder consumes 77 feature frames initially and advances by 64 frames (640 ms). It preserves the convolution, attention and decoder states across calls. Input blocks may be any length. `Text` contains the cumulative greedy output. Call `Finish()` once the microphone stops to flush delayed frames.
+For this checkpoint, the live encoder consumes 77 feature frames initially and advances by 64 frames (640 ms). It preserves the convolution, attention and decoder states across calls. Input blocks may be any length. `Text` contains the cumulative greedy output. Call `Finish()` once the microphone stops to flush delayed frames.
 
-For a short utterance up to 30 seconds, call `model.Transcribe(pcm)` for greedy decoding or `model.Transcribe(pcm, beamWidth: 4)` for TDT beam search. Full-context attention grows quadratically with duration.
+For a short utterance up to 30 seconds, call `model.Transcribe(pcm)` for greedy decoding or `model.Transcribe(pcm, beamWidth: 4)` for beam search. Full-context attention grows quadratically with duration.
 
-For approximate word timestamps in greedy mode, call `model.TranscribeWords(pcm)` offline or `session.GetWords()` during streaming and after `Finish()`. Each snapshot contains text, start and end times relative to the first sample. The algorithm groups SentencePiece tokens, shifts their 40 ms frame positions back by 320 ms and joins gaps of up to 120 ms. It clips times to the input duration and does not trim silence using VAD. The last word can change as new tokens arrive.
+For approximate word timestamps in greedy mode, call `model.TranscribeWords(pcm)` offline or `session.GetWords()` during streaming and after `Finish()`. Each snapshot contains text, start and end times relative to the first sample. The algorithm groups SentencePiece tokens, shifts their 40 ms frame positions back by 320 ms and joins gaps of up to 120 ms. It clips times to the input duration. Pass a SpeechDetector to the offline overload to trim silent edges. The last word can change as new tokens arrive.
 
 ### Speech detection and second pass
 
-Download and decompress [silero_vad.onnx.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/silero_vad.onnx.gz). Use the same model instance as above.
+Download [silero_vad.onnx.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/silero_vad.onnx.gz). Use the same model instance as above.
 
 ```csharp
-var conversation = new Conversation(model, "silero_vad.onnx");
+var conversation = new Conversation(model, "silero_vad.onnx.gz");
 foreach (float[] block in microphoneBlocks)
 {
     foreach (var segment in conversation.Push(block))
@@ -50,13 +52,34 @@ foreach (float[] block in microphoneBlocks)
 foreach (var segment in conversation.Finish()) Console.WriteLine(segment);
 ```
 
-The detector evaluates 512 samples at a time. This implementation keeps up to 320 ms of pre-roll, starts at probability 0.5 and commits after 512 ms below 0.35 or approximately 20 seconds. A full-context pass replaces partial text on commit. Segment times include padding and are approximate.
+The detector evaluates blocks of 512 samples. The French/German checkpoint uses up to 320 ms of pre-roll, starts at probability 0.5 and commits after 512 ms below the release threshold or about 20 seconds. A full-context pass replaces partial text on commit. Segment times include padding. Models with an end-of-turn head also evaluate the chance that the speaker has finished. Use `model.TranscribeTurn(pcm)` for that probability, which is null when no head is available.
+
+### Recordings, context and text
+
+```csharp
+var detector = new SpeechDetector("silero_vad.onnx.gz");
+foreach (var segment in model.TranscribeRecording(recording, detector))
+    Console.WriteLine($"{segment.Start} {model.FormatText(segment.Text)}");
+
+string biased = model.TranscribeWithPhrases(shortClip, ["Münchhausen", "Weltschiff"], beamWidth: 4);
+string contextual = model.TranscribeWithContext(shortClip, [("Kapitel über das Weltschiff", 1f)]);
+```
+
+Supply a `ReadOnlyMemory<float>` for the whole recording. The iterator uses VAD and full-context passes, splits after long pauses or about 20 seconds of speech and accepts a cancellation token. A forced cut can split a word. Use a single utterance of at most 30 seconds for the other two examples. Context biasing applies to offline beam search. It rewards token prefixes and refunds incomplete matches when a hypothesis leaves the prefix. FormatText applies the language's capitalization, sentence end and quotation rules. For longer texts, [TinyPar](PARAGRAPHS.md) predicts line and paragraph breaks.
 
 ### Compatibility
 
-The supported target is the linked **fr-de TZF5** checkpoint. German was tested with human speech. French is selectable but unvalidated. Newer models with the same language pair can use different architectures.
+| Tested checkpoint | Encoder | Decoder | Turn head | Live step |
+|---|---|---|---|---|
+| fr-de | Zipformer | LSTM/TDT | No | 640 ms |
+| en-ru-uk | Zipformer | LSTM/TDT | Yes | 320 ms |
+| en-es-it-pt | Zipformer | RNN-T | Yes | 320 ms |
+| hu-fi-et | Zapformer | TDT, two convolutions | No | 320 ms |
+| nl-sv-no-da-is-af | Zapformer | TDT, two convolutions | No | 320 ms |
 
-Outstanding upstream features include other TZF versions and Zapformer, other language bundles, automatic language identification, contextual phrase biasing, VAD-based trimming of word times, learned endpoint and paragraph models, full writing rules, multithreaded scheduling and ARM-specific kernels. The streaming session policy is specific to this port. See [upstream TinyASR](https://github.com/dkaraush/tinyasr) for the full feature set.
+The [pinned model directory](https://github.com/dkaraush/tinyasr/tree/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models) contains the weights. Pass the language code from the bundle or select it once with [TinyLID](LANGUAGE.md). The reader understands the TZF1–TZF7 headers. Tested files use TZF3, TZF5 and TZF7. Architecture and shape checks still apply. The test matrix covers model loading, decoding and packet boundaries. Only German on fr-de has a speech quality benchmark. The other four checkpoints were smoke-tested with German audio, which does not establish accuracy in their target languages.
+
+This port has its own managed API, scheduling, endpoint and long-recording policies. It does not duplicate the upstream C ABI, host worker callbacks, every upstream session option or all platform kernels. The default is one thread. Use `new Recognizer(path, "de", threads: 2)` to allow multiple workers for large INT4 projections. Streaming chunks generally stay below the parallel threshold. Concurrent calls on the same recognizer are unsupported. The overall inference pipeline still allocates intermediate objects.
 
 ## Can C# keep up with the Rust kernels?
 
@@ -77,6 +100,12 @@ Run from the root with .NET SDK 11. No external NuGet packages are needed.
 ```text
 dotnet build TinyASR.NET.slnx -c Release
 dotnet tests/bin/Release/net11.0/Tests.dll
+```
+
+For the optional integration tests use the German MLS clip 4705_13109_000003 from [the speech comparison](SPEECH.md) in raw float format. Place the five compressed TZF files named above, tinylid.bin.gz and tinypar.tpar.gz in the models directory. Supply the Silero model separately.
+
+```text
+dotnet tests/bin/Release/net11.0/Tests.dll models/fr-de.tzf.gz de3.pcm silero_vad.onnx.gz models
 ```
 
 The test executable includes an independent signed scalar calculation. It exercises all supported dispatches, half-way rounding, extreme weights, zero groups, scalar tails, reuse, overlap guards, disposal and zero managed allocations after warm-up.
@@ -107,12 +136,12 @@ All buffers use row-major order. Pass signed weight codes in [-8, 7] as one sbyt
 
 ## Implementation
 
-- Automatic selection prefers AVX-512 VNNI, then 256-bit VNNI, AVX2 and scalar. Pass a Kernel value to force a supported path.
+- Automatic selection prefers AVX-512 VNNI, then 256-bit VNNI, AVX2, Vector128 and scalar. The Vector128 path supports ARM SDOT, SSSE3 and portable SIMD. The ARM-specific instructions have not been tested on hardware. Pass a Kernel value to force a supported path.
 - NativeMemory.AlignedAlloc reserves 64-byte-aligned weight storage owned by a SafeHandle. The workspace rents a single ArrayPool<int> buffer for 32 activation rows, scales and offset corrections.
 - Packing adds the unsigned zero point once and maps four consecutive K values to each output lane. The two-panel AVX-512 path reuses each activation broadcast across 32 outputs.
 - The AVX2 path corrects two int16 sub-sums independently for groups up to 64. Each corrected lane is bounded by 32 × 8 × 127 = 32,512. Larger groups widen partial sums every 32 inputs. Vector128 operations reduce maxima and pack quantized values.
 - The layer retains the original group rescaling and floating-point addition order. The caller supplies output spans. There are no per-call buffer rentals or native allocations in Multiply.
-- Rust and the restricted benchmark fixture reader are used only by the comparison tools. The application uses its own TZF5 loader.
+- Rust and the restricted benchmark fixture reader are used only by the comparison tools. The application uses its own TZF loader.
 
 ## Credits
 

@@ -61,6 +61,7 @@ public sealed unsafe partial class Int4Matrix
     {
         if (Kernel == Kernel.Avx512) Wide<R>(a, row, w, sw, b, y, cols);
         else if (Kernel == Kernel.AvxVnni) Narrow<R, Vnni256>(a, row, w, sw, b, y, cols);
+        else if (Kernel == Kernel.Vector128) Portable<R>(a, row, w, sw, b, y, cols);
         else if (group <= 64) Narrow<R, ShortPairs>(a, row, w, sw, b, y, cols);
         else Narrow<R, LongPairs>(a, row, w, sw, b, y, cols);
     }

@@ -6,20 +6,43 @@ using static System.MathF;
 
 namespace TinyAsr;
 
-public sealed class Recognizer : IDisposable
+public sealed partial class Recognizer : IDisposable
 {
     readonly Weights weights;
     readonly int lang;
     readonly LogMel mel = new();
     bool disposed;
-    public Recognizer(string modelPath, string language = "de")
+    public Recognizer(string modelPath, string language = "de", int threads = 1)
+        : this(new Weights(modelPath, threads), language) { }
+
+    private Recognizer(Weights model, string language)
     {
-        weights = new(modelPath);
-        lang = Array.FindIndex(new[] { weights.Text["lang.0"], weights.Text["lang.1"] }, s => s == language);
-        if (lang < 0) { weights.Dispose(); throw new ArgumentException("Expected de or fr.", nameof(language)); }
+        weights = model;
+        string tag = language?.Trim().Replace('_', '-') ?? "";
+        lang = Array.FindIndex(weights.Languages, s => s.Replace('_', '-').Equals(tag, StringComparison.OrdinalIgnoreCase));
+        if (lang < 0 && tag.Length != 0)
+            lang = Array.FindIndex(weights.Languages, s => s.Split('-', '_')[0].Equals(tag, StringComparison.OrdinalIgnoreCase));
+        if (lang < 0) { weights.Dispose(); throw new ArgumentException($"Expected one of {string.Join(", ", weights.Languages)}.", nameof(language)); }
     }
+    public IReadOnlyList<string> Languages => Array.AsReadOnly(weights.Languages);
+    public bool HasTurnHead => weights.HasTurnHead;
+    internal float VadOn => weights.VadOn;
+    internal float VadOff => weights.VadOff;
+
+    public (string Text, float? Probability) TranscribeTurn(ReadOnlySpan<float> pcm)
+    {
+        var text = Run(pcm, 1, out Decoder? decoder, assessTurn: true);
+        return (text, decoder?.TurnProbability);
+    }
+
     public string Transcribe(ReadOnlySpan<float> pcm, int beamWidth = 1) =>
         Run(pcm, beamWidth, out _);
+
+    public string TranscribeWithPhrases(ReadOnlySpan<float> pcm, IEnumerable<string> phrases, int beamWidth = 4, float score = 1.3f) =>
+        Run(pcm, beamWidth, out _, graph: ContextGraph.FromPhrases(weights.Pieces, weights.Allowed[lang], phrases, score));
+
+    public string TranscribeWithContext(ReadOnlySpan<float> pcm, IEnumerable<(string Text, float Weight)> sources, int beamWidth = 4, float score = 1.3f) =>
+        Run(pcm, beamWidth, out _, graph: ContextGraph.FromSources(weights.Pieces, weights.Allowed[lang], sources, score));
 
     public Word[] TranscribeWords(ReadOnlySpan<float> pcm)
     {
@@ -27,11 +50,12 @@ public sealed class Recognizer : IDisposable
         return decoder?.GetWords(pcm.Length) ?? [];
     }
 
-    string Run(ReadOnlySpan<float> pcm, int beamWidth, out Decoder? decoder)
+    string Run(ReadOnlySpan<float> pcm, int beamWidth, out Decoder? decoder, bool assessTurn = false, ContextGraph? graph = null)
     {
         decoder = null;
         ObjectDisposedException.ThrowIf(disposed, this);
         if (beamWidth is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(beamWidth));
+        if (beamWidth == 1 && graph != null) throw new ArgumentException("Context biasing needs beam width >= 2.");
         int n = LogMel.FrameCount(pcm.Length);
         if (n < 16) return "";
         if (n > 3000) throw new ArgumentException("Use streaming for clips over 30 seconds.");
@@ -39,9 +63,10 @@ public sealed class Recognizer : IDisposable
         var features = new float[n * 80];
         for (int i = 0; i < n; i++) mel.Frame(pcm, i, features.AsSpan(i * 80));
         decoder = new Decoder(weights, lang);
-        var encoded = new Encoder(weights, lang, false).Encode(features);
-        if (beamWidth > 1) return decoder.Search(encoded, beamWidth);
-        decoder.Decode(encoded);
+        var encoded = weights.IsZap ? new ZapEncoder(weights, lang).Encode(features, 0, 0)
+            : new Encoder(weights, lang, false).Encode(features);
+        if (beamWidth > 1) return decoder.Search(encoded, beamWidth, graph);
+        decoder.Decode(encoded, assessTurn);
         return decoder.Text;
     }
 
@@ -58,12 +83,18 @@ public sealed class Recognizer : IDisposable
         long samples;
         public Word[] GetWords() => decoder.GetWords(samples);
         bool closed;
-        readonly float[] features = new float[77 * 80];
+        readonly float[] features;
+        readonly int step;
+        readonly ZapEncoder? zap;
+        readonly List<float> zapFrames = [];
         internal Session(Recognizer model)
         {
             ObjectDisposedException.ThrowIf(model.disposed, model);
             owner = model;
             model.weights.BeginPass();
+            step = 2 * model.weights.Chunk;
+            features = new float[(step + 13) * 80];
+            if (model.weights.IsZap) zap = new(model.weights, model.lang);
             encoder = new(model.weights, model.lang, true);
             decoder = new(model.weights, model.lang);
         }
@@ -84,16 +115,31 @@ public sealed class Recognizer : IDisposable
         void Process(bool final)
         {
             owner.weights.BeginPass();
-            while (LogMel.FrameCount(audio.Count, final) >= start + 77)
+            while (LogMel.FrameCount(audio.Count, final) >= start + step + 13)
             {
                 var feat = features;
-                for (int i = start == 0 ? 0 : 13; i < 77; i++) owner.mel.Frame(CollectionsMarshal.AsSpan(audio), start + i, feat.AsSpan(i * 80));
-                decoder.Decode(encoder.Encode(feat));
-                feat.AsSpan(64 * 80).CopyTo(feat);
-                audio.RemoveRange(0, (start + 63) * 160);
+                for (int i = start == 0 ? 0 : 13; i < step + 13; i++) owner.mel.Frame(CollectionsMarshal.AsSpan(audio), start + i, feat.AsSpan(i * 80));
+                if (zap == null) decoder.Decode(encoder.Encode(feat));
+                else ProcessZap();
+                feat.AsSpan(step * 80).CopyTo(feat);
+                audio.RemoveRange(0, (start + step - 1) * 160);
                 start = 1;
             }
         }
+        void ProcessZap()
+        {
+            var w = owner.weights;
+            zapFrames.AddRange(features.AsSpan(zapFrames.Count == 0 ? 0 : 13 * 80));
+            int max = (2 * w.Left + step + 13) * 80;
+            if (zapFrames.Count > max) zapFrames.RemoveRange(0, zapFrames.Count - max);
+            var all = zap!.Encode(zapFrames.ToArray(), w.Chunk, w.Left);
+            int t = all.Length / 512;
+            int take = Math.Min(w.Chunk / 2, t);
+            int end = Math.Max(t - 2, take);
+            if (take > 0) decoder.Decode(all[((end - take) * 512)..(end * 512)]);
+            w.Return(all);
+        }
+
         public string Finish()
         {
             if (!closed) { Push(new float[16000]); samples -= 16000; Process(true); closed = true; }
@@ -110,6 +156,7 @@ internal sealed partial class Decoder
     readonly float[] h = new float[512], cell = new float[512];
     float[] pred = [];
     int skip, run, prev;
+    readonly int[] context = new int[16];
     long frame;
     readonly List<(int Token, long Frame)> emissions = [];
     public string Text => text.ToString().Trim();
@@ -119,9 +166,8 @@ internal sealed partial class Decoder
         Advance(0);
     }
     static float Sig(float a) => 1 / (1 + Exp(-a));
-    void Advance(int id)
+    float[] Recurrent(int id)
     {
-        var emb = w["decoder.embedding.weight"];
         var v = w.InputGates(id);
         var u = w.Linear("decoder.lstm.weight_hh_l0", h);
         var b = w["decoder.lstm.bias_ih_l0"]; var c = w["decoder.lstm.bias_hh_l0"];
@@ -132,9 +178,22 @@ internal sealed partial class Decoder
             h[j] = Sig(u[j + 1536]) * Tanh(cell[j]);
         }
         w.Return(u);
-        var y = w.Linear("decoder.lstm_proj", h);
+        return w.Linear("decoder.lstm_proj", h);
+    }
+
+    void Advance(int id, float[]? capture = null)
+    {
+        if (w.IsZap)
+        {
+            Array.Copy(context, 1, context, 0, 15);
+            context[15] = id;
+            FinishAdvance(Convolution(), capture);
+            return;
+        }
+        var emb = w["decoder.embedding.weight"];
+        var y = w.HasLstm ? Recurrent(id) : w.Rent(512, true);
         var conv = w["decoder.conv.weight"];
-        float gate = w["decoder.lstm_gate_m.g"][0];
+        float gate = w.HasLstm ? w["decoder.lstm_gate_m.g"][0] : 0;
         for (int o = 0; o < 512; o++)
         {
             float s = 0;
@@ -147,27 +206,46 @@ internal sealed partial class Decoder
             y[o] = Max(0, s) + gate * y[o];
         }
         prev = id;
+        FinishAdvance(y, capture);
+    }
+
+    void FinishAdvance(float[] y, float[]? capture)
+    {
+        if (capture != null)
+        {
+            y.CopyTo(capture, 0);
+            w.Return(y);
+            return;
+        }
+        if (w.LanguageBias is { } bias)
+            for (int j = 0; j < 512; j++) y[j] += bias[lang * 512 + j];
         w.Return(pred);
         pred = w.Linear("joiner.decoder_proj", y);
         w.Return(y);
     }
-    public void Decode(float[] enc)
+    public void Decode(float[] enc, bool assessTurn = false)
     {
         var ep = w.Linear("joiner.encoder_proj", enc);
         var joint = w.Rent(512);
+        var allowed = w.Allowed[lang];
+        bool tdt = w.HasDuration;
         int i = skip, t = ep.Length / 512;
         while (i < t)
         {
             for (int j = 0; j < 512; j++) joint[j] = Tanh(ep[i * 512 + j] + pred[j]);
             var scores = w.Linear("joiner.output_linear", joint, lang);
-            var dur = w.Linear("joiner.duration_linear", joint);
+
             int best = 0;
             for (int j = 1; j < scores.Length; j++)
-                if ((j < 32 || (j - 32) / 1024 == lang) && scores[j] > scores[best]) best = j;
+                if (allowed[j] && scores[j] > scores[best]) best = j;
             int d = best == 0 ? 1 : 0;
-            for (int j = d + 1; j < dur.Length; j++) if (dur[j] > dur[d]) d = j;
+            if (tdt)
+            {
+                var dur = w.Linear("joiner.duration_linear", joint);
+                for (int j = d + 1; j < dur.Length; j++) if (dur[j] > dur[d]) d = j;
+                w.Return(dur);
+            }
             w.Return(scores);
-            w.Return(dur);
             if (best != 0)
             {
                 if (best != 12)
@@ -178,11 +256,12 @@ internal sealed partial class Decoder
                 Advance(best);
             }
             run = d == 0 ? run + 1 : 0;
-            if (run >= 5) { d = 1; run = 0; }
+            if (run >= (tdt ? 5 : 3)) { d = 1; run = 0; }
             i += d;
         }
         w.Return(joint);
         w.Return(ep);
+        if (assessTurn && w.HasTurnHead) TurnProbability = ScoreTurn(enc);
         w.Return(enc);
         frame += t;
         skip = i - t;
