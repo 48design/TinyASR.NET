@@ -12,8 +12,8 @@ public sealed partial class Recognizer : IDisposable
     readonly int lang;
     readonly LogMel mel = new();
     bool disposed;
-    public Recognizer(string modelPath, string language = "de", int threads = 1)
-        : this(new Weights(modelPath, threads), language) { }
+    public Recognizer(string modelPath, string language = "de", int threads = 1, ParallelFor? parallelFor = null)
+        : this(new Weights(modelPath, threads) { HostParallelFor = parallelFor }, language) { }
 
     private Recognizer(Weights model, string language)
     {
@@ -44,9 +44,9 @@ public sealed partial class Recognizer : IDisposable
     public string TranscribeWithContext(ReadOnlySpan<float> pcm, IEnumerable<(string Text, float Weight)> sources, int beamWidth = 4, float score = 1.3f) =>
         Run(pcm, beamWidth, out _, graph: ContextGraph.FromSources(weights.Pieces, weights.Allowed[lang], sources, score));
 
-    public Word[] TranscribeWords(ReadOnlySpan<float> pcm)
+    public Word[] TranscribeWords(ReadOnlySpan<float> pcm, int beamWidth = 1)
     {
-        Run(pcm, 1, out Decoder? decoder);
+        Run(pcm, beamWidth, out Decoder? decoder);
         return decoder?.GetWords(pcm.Length) ?? [];
     }
 
@@ -65,7 +65,7 @@ public sealed partial class Recognizer : IDisposable
         decoder = new Decoder(weights, lang);
         var encoded = weights.IsZap ? new ZapEncoder(weights, lang).Encode(features, 0, 0)
             : new Encoder(weights, lang, false).Encode(features);
-        if (beamWidth > 1) return decoder.Search(encoded, beamWidth, graph);
+        if (beamWidth > 1) return decoder.Search(encoded, beamWidth, graph, assessTurn);
         decoder.Decode(encoded, assessTurn);
         return decoder.Text;
     }
@@ -77,7 +77,7 @@ public sealed partial class Recognizer : IDisposable
     {
         readonly Recognizer owner;
         readonly Encoder encoder;
-        readonly Decoder decoder;
+        internal readonly Decoder decoder;
         readonly List<float> audio = [];
         int start;
         long samples;

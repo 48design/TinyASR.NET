@@ -4,6 +4,12 @@ using System.Runtime.InteropServices;
 
 if (args.Length < 2) { Console.Error.WriteLine("Transcribe fr-de.tzf[.gz] audio.f32 ..."); return 1; }
 using var recognizer = new Recognizer(args[0], Environment.GetEnvironmentVariable("TINYASR_LANGUAGE") ?? "de");
+if (args[1] == "--sessions")
+{
+    if (args.Length < 4) throw new ArgumentException("Expected model, --sessions, Silero path and recording(s).");
+    Sessions.Compare(recognizer, args[2], args[3..]);
+    return 0;
+}
 if (args[1] == "--compare")
 {
     if (args.Length < 5 || !int.TryParse(args[3], out int rounds) || rounds < 1)

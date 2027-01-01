@@ -68,7 +68,7 @@ internal sealed class Int8Projection
         return max / 127;
     }
 
-    internal void Run(float[] x, float[] y, float[]? bias)
+    internal void Run(Span<float> x, Span<float> y, float[]? bias)
     {
         if (x.Length % k != 0 || y.Length != (long)x.Length / k * n || bias is not null && bias.Length < n)
             throw new InvalidDataException("Invalid INT8 projection buffers");
@@ -129,12 +129,12 @@ internal sealed class Int8Projection
         }
     }
 
-    void Portable(float[] x, float[] y, float[]? bias)
+    void Portable(Span<float> x, Span<float> y, float[]? bias)
     {
         Span<sbyte> codes = stackalloc sbyte[k];
         for (int i = 0; i < x.Length / k; i++)
         {
-            var a = x.AsSpan(i * k, k);
+            var a = x.Slice(i * k, k);
             float max = 0;
             foreach (float v in a) max = MathF.Max(max, MathF.Abs(v));
             float inv = max == 0 ? 0 : 127 / max;

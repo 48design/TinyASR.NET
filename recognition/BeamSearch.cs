@@ -16,7 +16,28 @@ internal sealed partial class Decoder
         Advance(id);
     }
 
-    private sealed record Path(Decoder State, string Tokens, int Pending, float Score, int Context = 0);
+    private sealed record Emission(int Token, int Frame, Emission? Previous);
+    private sealed record Path(Decoder State, string Tokens, int Pending, float Score, int Context = 0, Emission? Tail = null)
+    {
+        public Path Append(Decoder state, int id, int frame, float score, int context) =>
+            id == 0 ? new(state, Tokens, 0, score, context, Tail)
+                    : new(state, Tokens + (char)id, id, score, context, new(id, frame, Tail));
+    }
+
+    // Alignment paths with the same token prefix have identical decoder state.
+    // The cache only lives for the current search. Paths keep their own times.
+    sealed class StateCache
+    {
+        readonly Dictionary<string, Decoder> states = new(StringComparer.Ordinal);
+
+        internal Decoder Get(Path path)
+        {
+            if (path.Pending == 0) return path.State;
+            if (states.TryGetValue(path.Tokens, out var state)) return state;
+            if (states.Count == 128) states.Clear();
+            return states[path.Tokens] = new Decoder(path.State, path.Pending);
+        }
+    }
 
     private static void Merge(List<Path> bucket, Path candidate)
     {
@@ -72,6 +93,7 @@ internal sealed partial class Decoder
         List<Path> active = [new(this, "", 0, 0)], next = [];
         var states = new Decoder[width];
         Span<Candidate> top = stackalloc Candidate[width];
+        var cache = new StateCache();
         float[] joint = new float[pred.Length];
         for (int i = 0; i < ep.Length / joint.Length; i++)
         {
@@ -79,7 +101,7 @@ internal sealed partial class Decoder
             for (int index = 0; index < active.Count; index++)
             {
                 var path = active[index];
-                states[index] = path.Pending == 0 ? path.State : new Decoder(path.State, path.Pending);
+                states[index] = cache.Get(path);
                 var tokens = Joint(ep, i, joint, states[index]);
                 for (int id = 0; id < tokens.Length; id++)
                 {
@@ -92,22 +114,26 @@ internal sealed partial class Decoder
             next.Clear();
             foreach (var (score, id, index, state) in top[..count])
             {
-                var prefix = active[index].Tokens;
-                Merge(next, new(states[index], id == 0 ? prefix : prefix + (char)id, id, score, state));
+                Merge(next, active[index].Append(states[index], id, i, score, state));
             }
             (active, next) = (next, active);
         }
         return active;
     }
 
-    internal string Search(float[] encoded, int width, ContextGraph? context = null)
+    internal string Search(float[] encoded, int width, ContextGraph? context = null, bool assessTurn = false)
     {
         var ep = w.Linear("joiner.encoder_proj", encoded);
         var finished = w.HasDuration ? Tdt(ep, width, context) : Rnnt(ep, width, context);
         w.Return(ep);
-        w.Return(encoded);
         var best = finished.MaxBy(p => p.Score + (context?.Finish(p.Context) ?? 0))!;
-        return string.Concat(best.Tokens.Where(id => id != 12).Select(id => w.Pieces[id])).Replace('▁', ' ').Trim();
+        for (var node = best.Tail; node != null; node = node.Previous)
+            if (node.Token != 12) emissions.Add((node.Token, node.Frame));
+        emissions.Reverse();
+        if (assessTurn && w.HasTurnHead) TurnProbability = ScoreTurn(encoded);
+        w.Return(encoded);
+        foreach (var (token, _) in emissions) text.Append(w.Pieces[token].Replace('▁', ' '));
+        return Text;
     }
 
     List<Path> Tdt(float[] ep, int width, ContextGraph? context)
@@ -118,6 +144,7 @@ internal sealed partial class Decoder
         buckets[0].Add(new(this, "", 0, 0));
         Span<Candidate> top = stackalloc Candidate[width];
         Span<Candidate> candidates = stackalloc Candidate[width];
+        var cache = new StateCache();
         float[] joint = new float[pred.Length];
         for (int i = 0; i < t; i++)
         {
@@ -128,7 +155,7 @@ internal sealed partial class Decoder
                 List<Path> stay = [];
                 foreach (var path in current.OrderByDescending(p => p.Score).Take(width))
                 {
-                    var state = path.Pending == 0 ? path.State : new Decoder(path.State, path.Pending);
+                    var state = cache.Get(path);
                     var tokens = Joint(ep, i, joint, state);
                     var duration = w.Linear("joiner.duration_linear", joint);
                     Normalize(duration);
@@ -147,7 +174,7 @@ internal sealed partial class Decoder
                     foreach (var (score, id, d, nextState) in candidates[..pairCount])
                     {
                         var dest = d == 0 && round < 5 ? stay : buckets[Math.Min(t, i + Math.Max(1, d))];
-                        Merge(dest, new(state, id == 0 ? path.Tokens : path.Tokens + (char)id, id, score, nextState));
+                        Merge(dest, path.Append(state, id, i, score, nextState));
                     }
                 }
                 current = stay;

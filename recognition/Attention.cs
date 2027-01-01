@@ -26,6 +26,20 @@ internal sealed partial class Encoder
         return ((Vector256.ConvertToInt32(e) + Vector256.Create(127)) << 23).AsSingle() * poly;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static Vector512<float> AttentionExp(Vector512<float> value)
+    {
+        var t = Vector512.Clamp(value * 1.44269504f, Vector512.Create(-126f), Vector512.Create(126f));
+        var e = Vector512.Floor(t);
+        var f = t - e;
+        var poly = Vector512.Create(.009618129f) + f * .001333355f;
+        poly = Vector512.Create(.05550411f) + f * poly;
+        poly = Vector512.Create(.2402265f) + f * poly;
+        poly = Vector512.Create(.6931472f) + f * poly;
+        poly = Vector512<float>.One + f * poly;
+        return ((Vector512.ConvertToInt32(e) + Vector512.Create(127)) << 23).AsSingle() * poly;
+    }
+
     static void Softmax(Span<float> a)
     {
         int count = Vector256.IsHardwareAccelerated ? a.Length & ~7 : 0;
@@ -38,10 +52,22 @@ internal sealed partial class Encoder
         for (int i = count; i < a.Length; i++) max = Max(max, a[i]);
 
         var sum = Vector256<float>.Zero;
-        for (int i = 0; i < count; i += 8)
+        int next = 0;
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
         {
-            var e = AttentionExp(Vector256.LoadUnsafe(ref a[i]) - Vector256.Create(max));
-            e.StoreUnsafe(ref a[i]);
+            for (; next <= count - 16; next += 16)
+            {
+                var e = AttentionExp(Vector512.LoadUnsafe(ref a[next]) - Vector512.Create(max));
+                e.StoreUnsafe(ref a[next]);
+                // Preserve the eight-lane reduction order across ISA paths.
+                sum += e.GetLower();
+                sum += e.GetUpper();
+            }
+        }
+        for (; next < count; next += 8)
+        {
+            var e = AttentionExp(Vector256.LoadUnsafe(ref a[next]) - Vector256.Create(max));
+            e.StoreUnsafe(ref a[next]);
             sum += e;
         }
         float total = Vector256.Sum(sum);
@@ -68,9 +94,9 @@ internal sealed partial class Encoder
         return pe;
     }
 
-    float[] Attention(string p, float[] x, int t, int h, float[] pe, int l)
+    float[] Attention(string p, Tensor x, int t, int h, float[] pe, int l)
     {
-        var y = w.Linear(p + ".in_proj", x);
+        var y = w.Project(p + ".in_proj", x);
         bool reuse = live && l == left;
         if (!reuse || !projectedPositions.TryGetValue((p, t), out var pos))
         {
@@ -78,14 +104,14 @@ internal sealed partial class Encoder
             if (reuse) projectedPositions[(p, t)] = pos;
         }
         int d = h * 32, width = 68 * h, tk = t + l;
-        var keys = w.Rent(t * d);
-        for (int i = 0; i < t; i++) Array.Copy(y, i * width + d, keys, i * d, d);
+        var keys = w.Temporary(t * d);
+        for (int i = 0; i < t; i++) Array.Copy(y.Data, i * width + d, keys.Data, i * d, d);
         keys = Cache(p, keys, left * d);
         if (y.Length != t * width || keys.Length != tk * d || pos.Length != (t + tk - 1) * 4 * h)
             throw new InvalidDataException("Invalid attention shape.");
         var a = w.AttentionBuffer(checked(h * t * tk));
         if (Vector256.IsHardwareAccelerated && t >= 8 && tk >= 16)
-            Score(y, keys, pos, a, t, tk, h);
+            Score(y.Data, keys.Data, pos, a, t, tk, h);
         else
         {
             for (int head = 0; head < h; head++)
@@ -93,8 +119,8 @@ internal sealed partial class Encoder
                 {
                     var row = a.AsSpan((head * t + i) * tk, tk);
                     for (int j = 0; j < tk; j++)
-                        row[j] = Weights.Dot(y, i * width + head * 32, keys, j * d + head * 32, 32)
-                            + Weights.Dot(y, i * width + 2 * d + head * 4, pos, ((t - 1 - i + j) * h + head) * 4, 4);
+                        row[j] = Weights.Dot(y.Data, i * width + head * 32, keys.Data, j * d + head * 32, 32)
+                            + Weights.Dot(y.Data, i * width + 2 * d + head * 4, pos, ((t - 1 - i + j) * h + head) * 4, 4);
                     Softmax(row);
                 }
         }
@@ -104,16 +130,16 @@ internal sealed partial class Encoder
         return a;
     }
 
-    void Mix(string p, float[] x, float[] att, int t, int h, int l, bool nonlinear = false)
+    void Mix(string p, Tensor x, float[] att, int t, int h, int l, bool nonlinear = false)
     {
-        var v = w.Linear(p + ".in_proj", x);
+        var v = w.Project(p + ".in_proj", x);
         int d = v.Length / t / (nonlinear ? 3 : 1), size = d / h;
         bool blocked = Vector256.IsHardwareAccelerated && t >= 8 && (size == 12 || size % 16 == 0);
-        var y = w.Rent(d * t, !blocked);
-        float[] a = v;
+        var y = w.Temporary(d * t, !blocked);
+        Tensor a = v;
         if (nonlinear)
         {
-            a = w.Rent(d * t);
+            a = w.Temporary(d * t);
             for (int i = 0; i < t; i++)
             {
                 int j = 0, offset = i * 3 * d;
@@ -131,7 +157,7 @@ internal sealed partial class Encoder
         if (a.Length != (t + l) * d || att.Length < h * t * (t + l) || d != h * size)
             throw new InvalidDataException("Invalid value shape.");
         if (blocked)
-            Weighted(att, a, y, t, t + l, h, size);
+            Weighted(att, a.Data, y.Data, t, t + l, h, size);
         else
         {
             for (int head = 0; head < h; head++)
@@ -141,13 +167,18 @@ internal sealed partial class Encoder
                         float f = att[(head * t + i) * (t + l) + j];
                         int b = i * d + head * size, c = j * d + head * size, k = 0;
                         for (; k <= size - Vector<float>.Count; k += Vector<float>.Count)
-                            (new Vector<float>(y, b + k) + new Vector<float>(a, c + k) * f).CopyTo(y, b + k);
+                            (new Vector<float>(y.Data, b + k) + new Vector<float>(a.Data, c + k) * f).CopyTo(y.Data, b + k);
                         for (; k < size; k++) y[b + k] += a[c + k] * f;
                     }
         }
         if (nonlinear)
             for (int i = 0; i < t; i++)
-                for (int j = 0; j < d; j++) y[i * d + j] *= v[(3 * i + 2) * d + j];
+            {
+                int j = 0, target = i * d, gate = (3 * i + 2) * d;
+                for (; j <= d - Vector<float>.Count; j += Vector<float>.Count)
+                    (new Vector<float>(y.Data, target + j) * new Vector<float>(v.Data, gate + j)).CopyTo(y.Data, target + j);
+                for (; j < d; j++) y[target + j] *= v[gate + j];
+            }
         w.Return(a);
         if (nonlinear) w.Return(v);
         Residual(p, x, y);

@@ -28,7 +28,7 @@ internal sealed partial class Encoder
                 var e = filters[8] * (j == bins - 1 ? 0f : x[p + 2 * bins + 1]);
                 (((a + b) + (c + d)) + e + bias).StoreUnsafe(ref y[p * 8]);
             }
-        return Swoosh(y, true);
+        return Swoosh(y, true).Data;
     }
 
     float[] Conv3(float[] x, int freq, int channels, int step, string name)
@@ -46,7 +46,7 @@ internal sealed partial class Encoder
         w.Return(x);
         var y = w.Linear(name, col);
         w.Return(col);
-        return Swoosh(y, true);
+        return Swoosh(y, true).Data;
     }
 
     static void Depthwise(float[] padded, float[] y, float[] dw, float[] bias)
@@ -151,7 +151,7 @@ internal sealed partial class Encoder
         float[] y = w.Rent(t * row);
         Depthwise(padded, y, dw, bias);
         w.Return(padded);
-        var u = Swoosh(w.Linear(p + "pointwise_conv1", y));
+        var u = Swoosh(w.Linear(p + "pointwise_conv1", y)).Data;
         w.Return(y);
         var z = w.Linear(p + "pointwise_conv2", u);
         w.Return(u);

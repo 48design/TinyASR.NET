@@ -129,7 +129,7 @@ internal sealed partial class Weights : IDisposable
         }
         bool front = IsZap && key.EndsWith(".weight") &&
             (key.StartsWith("encoder_embed.conv.") || key.StartsWith("encoder_embed.convnext.pointwise_conv"));
-        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported && n % 16 == 0 &&
+        if (FloatPanels.IsSupported && n % 16 == 0 &&
             (front || key.EndsWith(".out_proj.weight") || key.EndsWith(".linear_pos.weight") ||
             key is "encoder_embed.out.weight" or "joiner.output_linear.weight" or "encoder_embed.conv.4.weight"))
             panels.Add(key, new(data, n, k));
@@ -177,22 +177,23 @@ internal sealed partial class Weights : IDisposable
         if (x.Length % k != 0) throw new InvalidDataException(name);
         int m = x.Length / k;
         float[] y = Rent(checked(m * n));
+        Multiply(layer, x, y, language);
+        return y;
+    }
+
+    void Multiply(Projection layer, Tensor x, Tensor y, int language)
+    {
+        int m = x.Length / layer.K;
         var bias = layer.Bias;
-        if (layer.Int8 is { } quantized) quantized.Run(x, y, bias);
+        if (layer.Int8 is { } quantized) quantized.Run(x.Span, y.Span, bias);
         else if (layer.Int4 is { } matrix)
         {
-            if (maxThreads > 1 && m >= 64 && (long)m * k * n >= 4_194_304)
-                MultiplyRows(matrix, x, bias, y, m, n, k);
-            else matrix.Multiply(x, bias, y, buffers[k]);
+            if (SplitRows(m, layer.N, layer.K)) MultiplyRows(layer, x.Data, y.Data, m);
+            else matrix.Multiply(x.Span, bias, y.Span, buffers[layer.K]);
         }
-        else if (layer.Float is { } fp) fp.Run(x, y, bias, ExclusiveBlocks ? language : -1);
-        else
-        {
-            var w = layer.Original!;
-            for (int i = 0; i < m; i++)
-                for (int j = 0; j < n; j++) y[i * n + j] = Dot(x, i * k, w, j * k, k) + (bias?[j] ?? 0);
-        }
-        return y;
+        else if (layer.Float is { } fp) fp.Run(x.Span, y.Span, bias, ExclusiveBlocks ? language : -1);
+        else if (SplitRows(m, layer.N, layer.K)) MultiplyRows(layer, x.Data, y.Data, m);
+        else FloatRows(layer, x.Data, y.Data, 0, m);
     }
 
     public void Dispose()

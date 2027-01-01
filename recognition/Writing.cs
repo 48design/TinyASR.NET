@@ -29,14 +29,14 @@ internal sealed record Writing(string Units = "word", string Stop = ".", string 
             w.Text.GetValueOrDefault(prefix + "ends", ""), w.Text.GetValueOrDefault(prefix + "trim", ""));
     }
 
-    bool IsEnd(string word)
+    internal bool IsEnd(string word)
     {
         int n = word.Length;
         if (n > 0 && word[^1] is '"' or '»') n--;
         return n > 0 && (".?!…។؟".Contains(word[n - 1]) || Ends.Contains(word[n - 1]));
     }
 
-    static string Capitalize(string word)
+    internal static string Capitalize(string word)
     {
         int offset = 0;
         foreach (Rune rune in word.EnumerateRunes())
@@ -52,7 +52,7 @@ internal sealed record Writing(string Units = "word", string Stop = ".", string 
         return word;
     }
 
-    static void Balance(string[] words)
+    internal static void Balance(string[] words)
     {
         Stack<(int Word, int Offset)> open = new();
         for (int i = 0; i < words.Length; i++)

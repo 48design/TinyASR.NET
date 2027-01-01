@@ -4,9 +4,19 @@ An independent C# port of [TinyASR by dkaraush](https://github.com/dkaraush/tiny
 
 Run Zipformer or Zapformer speech recognition on the CPU, stream microphone samples or transcribe a recording. The .NET 11 runtime path is written in C# and needs no Rust binary, ONNX Runtime or cloud service. Models are downloaded separately.
 
-[German speech performance](PERFORMANCE.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
+[German speech performance](PERFORMANCE.md) · [Live sessions](LIVE.md) · [Long recordings](RECORDINGS.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
 
-The paired German benchmark covers 12 recordings by nine speakers. Aggregate C# throughput exceeded the Rust reference in both modes on a shared AVX-512 server. Individual runs varied widely, and the original four clips had a slower C# offline median. See the [full measurements](PERFORMANCE.md) before extrapolating to other machines or models.
+In six paired rounds on **12 German recordings from nine speakers**, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. See [measurements and limitations](PERFORMANCE.md).
+
+## Choose an API
+
+| Input and goal | Entry point |
+|---|---|
+| Microphone, revisable words and final sentences | [StartLive](LIVE.md) with Silero and optional TinyPar |
+| Causal recognition with minimal processing | StartStream |
+| Short utterance, up to 30 seconds | Transcribe or TranscribeWords |
+| Long recording or incoming file chunks | [StartRecording or TranscribeRecordingWords](RECORDINGS.md) |
+| One-time language selection | [Recognizer.ForAudio](LANGUAGE.md) |
 
 ## Recognize German speech
 
@@ -35,11 +45,11 @@ For this checkpoint, the live encoder consumes 77 feature frames initially and a
 
 For a short utterance up to 30 seconds, call `model.Transcribe(pcm)` for greedy decoding or `model.Transcribe(pcm, beamWidth: 4)` for beam search. Full-context attention grows quadratically with duration.
 
-For approximate word timestamps in greedy mode, call `model.TranscribeWords(pcm)` offline or `session.GetWords()` during streaming and after `Finish()`. Each snapshot contains text, start and end times relative to the first sample. The algorithm groups SentencePiece tokens, shifts their 40 ms frame positions back by 320 ms and joins gaps of up to 120 ms. It clips times to the input duration. Pass a SpeechDetector to the offline overload to trim silent edges. The last word can change as new tokens arrive.
+For approximate word timestamps, call `model.TranscribeWords(pcm, beamWidth: 4)` offline (default width 1) or `session.GetWords()` during streaming and after `Finish()`. Each snapshot contains text, start and end times relative to the first sample. The algorithm groups SentencePiece tokens, shifts their 40 ms frame positions back by 320 ms and joins gaps of up to 120 ms. It clips times to the input duration. Pass a SpeechDetector to the offline overload to trim silent edges. The last word can change as new tokens arrive.
 
 ### Speech detection and second pass
 
-Download [silero_vad.onnx.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/silero_vad.onnx.gz). Use the same model instance as above.
+Use [StartLive](LIVE.md) for the full event stream with partial corrections, stable sentence commits and optional end-of-turn probabilities. The simpler Conversation helper below uses fixed pause thresholds. Download [silero_vad.onnx.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/silero_vad.onnx.gz). Use the same model instance as above.
 
 ```csharp
 var conversation = new Conversation(model, "silero_vad.onnx.gz");
@@ -65,7 +75,7 @@ string biased = model.TranscribeWithPhrases(shortClip, ["Münchhausen", "Weltsch
 string contextual = model.TranscribeWithContext(shortClip, [("Kapitel über das Weltschiff", 1f)]);
 ```
 
-Supply a `ReadOnlyMemory<float>` for the whole recording. The iterator uses VAD and full-context passes, splits after long pauses or about 20 seconds of speech and accepts a cancellation token. A forced cut can split a word. Use a single utterance of at most 30 seconds for the other two examples. Context biasing applies to offline beam search. It rewards token prefixes and refunds incomplete matches when a hypothesis leaves the prefix. FormatText applies the language's capitalization, sentence end and quotation rules. For longer texts, [TinyPar](PARAGRAPHS.md) predicts line and paragraph breaks.
+Supply a `ReadOnlyMemory<float>` for the whole recording or feed packets to [StartRecording](RECORDINGS.md). The iterator uses VAD and full-context passes, splits after long pauses or about 20 seconds of speech and accepts a cancellation token. A forced cut can split a word. Use a single utterance of at most 30 seconds for the other two examples. Context biasing applies to beam search, including live second passes. It rewards token prefixes and refunds incomplete matches when a hypothesis leaves the prefix. FormatText applies the language's capitalization, sentence end and quotation rules. For longer texts, [TinyPar](PARAGRAPHS.md) predicts line and paragraph breaks.
 
 ### Compatibility
 
@@ -79,7 +89,13 @@ Supply a `ReadOnlyMemory<float>` for the whole recording. The iterator uses VAD 
 
 The [pinned model directory](https://github.com/dkaraush/tinyasr/tree/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models) contains the weights. Pass the language code from the bundle or select it once with [TinyLID](LANGUAGE.md). The reader understands the TZF1–TZF7 headers. Tested files use TZF3, TZF5 and TZF7. Architecture and shape checks still apply. The test matrix covers model loading, decoding and packet boundaries. Only German on fr-de has a speech quality benchmark. The other four checkpoints were smoke-tested with German audio, which does not establish accuracy in their target languages.
 
-This port has its own managed API, scheduling, endpoint and long-recording policies. It does not duplicate the upstream C ABI, host worker callbacks, every upstream session option or all platform kernels. The default is one thread. Use `new Recognizer(path, "de", threads: 2)` to allow multiple workers for large INT4 projections. Streaming chunks generally stay below the parallel threshold. Concurrent calls on the same recognizer are unsupported. The overall inference pipeline still allocates intermediate objects.
+The managed API targets the recognition functionality of [upstream API v10](https://github.com/dkaraush/tinyasr/blob/caecfc07cc1ebc5cc13337642ae7641c56455a6d/src/lib.rs). It exposes C# events and iterators. It has no C ABI or Rust runtime dependency. Floating-point kernels, endpoint timing and formatting can differ. The live worker limits an open region to 25 seconds. The recording worker prefers a sentence end or a pause near its 20-second limit.
+
+### Threads and memory
+
+The default is one thread. Use `new Recognizer(path, "de", threads: 2)` to parallelize large matrix projections. Most streaming steps stay below the built-in threshold. To use an existing scheduler, pass `parallelFor: (count, run) => Parallel.For(0, count, run)` with a thread count above one. The callback must execute each index once, wait for every task and return synchronously. Do not retain the callback or reenter the recognizer. Use separate recognizers for concurrent calls.
+
+The isolated INT4 layer has no managed allocations after warm-up. Full recognition still allocates. The encoder reuses buffers across different utterance lengths. See [memory measurements](PERFORMANCE.md#why-change-buffer-reuse).
 
 ## Can C# keep up with the Rust kernels?
 

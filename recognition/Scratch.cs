@@ -1,7 +1,7 @@
 namespace TinyAsr;
 
-// One cache per model, used sequentially. Exact lengths matter because tensor shapes
-// are inferred from array lengths. Retain at most 48 MiB per mode across utterances.
+// One cache per model, used sequentially. Offline tensors can share size classes.
+// Keep at most 48 MiB per mode and another 24 MiB for embedding tiles.
 internal sealed partial class Weights
 {
     sealed class Storage
@@ -40,16 +40,10 @@ internal sealed partial class Weights
 
     internal void UseEmbeddingPool(bool active) => current = active ? embedding : offline;
 
-    int previousFrames;
 
     internal void BeginPass(int offlineFrames = 0)
     {
         current = offlineFrames == 0 ? streaming : offline;
-        if (offlineFrames > 0 && previousFrames != offlineFrames)
-        {
-            offline.Clear();
-            previousFrames = offlineFrames;
-        }
     }
 
     Dictionary<int, Stack<float[]>> idle => (current ?? offline).Idle;

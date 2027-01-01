@@ -24,6 +24,7 @@ internal static class SpeechTests
         string offline = model.Transcribe(pcm);
         if (string.IsNullOrWhiteSpace(offline)) throw new Exception("Empty offline result");
         CheckWords(model.TranscribeWords(pcm), offline, pcm.Length);
+        CheckWords(model.TranscribeWords(pcm, 4), model.Transcribe(pcm, 4), pcm.Length);
         var first = model.StartStream();
         first.Push(pcm);
         var expected = first.Finish();
@@ -43,6 +44,8 @@ internal static class SpeechTests
         if (args.Length > 2)
         {
             var detector = new SpeechDetector(args[2]);
+            LiveTests.Run(model, args[2], pcm);
+            RecordingTests.Run(model, args[2], pcm);
             float a = detector.Probability(new float[512]);
             detector.Reset();
             if (!(a < .5f) || detector.Probability(new float[512]) != a) throw new Exception("Invalid VAD reset");
@@ -55,6 +58,7 @@ internal static class SpeechTests
             var segments = conversation.Push(pcm).Concat(conversation.Finish()).ToArray();
             if (segments.Length == 0 || conversation.Finish().Count != 0) throw new Exception("Invalid segments");
         }
+        ParallelTests.Run(args[0], pcm);
         if (args.Length > 3) ModelTests.Run(args[3], pcm, offline);
         Console.WriteLine("Offline, intermediate streaming text, packet invariance and flush passed.");
     }
