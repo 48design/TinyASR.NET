@@ -4,9 +4,11 @@ An independent C# port of [TinyASR by dkaraush](https://github.com/dkaraush/tiny
 
 Run Zipformer or Zapformer speech recognition on the CPU, stream microphone samples or transcribe a recording. The .NET 11 runtime path is written in C# and needs no Rust binary, ONNX Runtime or cloud service. Models are downloaded separately.
 
-[German speech performance](PERFORMANCE.md) · [Live sessions](LIVE.md) · [Long recordings](RECORDINGS.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
+[Live benchmarks](LIVE_PERFORMANCE.md) · [German speech performance](PERFORMANCE.md) · [Live sessions](LIVE.md) · [Long recordings](RECORDINGS.md) · [Compatibility](#compatibility) · [Language detection](LANGUAGE.md) · [Paragraphs](PARAGRAPHS.md) · [INT4 benchmarks](RESULTS.md)
 
-In six paired rounds on **12 German recordings from nine speakers**, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. A separate [AVX2 fallback check](PERFORMANCE.md#avx2-fallback) on four of those clips reached 1.164× offline and 1.107× streaming. See [measurements and limitations](PERFORMANCE.md).
+On **12 German recordings from nine speakers**, the full live pipeline with Silero and beam search reached **2.53× Rust throughput** using the respective defaults. The default C# correction interval is 3.2 seconds during continuous speech. At the upstream interval of 320 ms it reached **1.19×**. Both settings support earlier corrections at pauses and causal partials between corrections. These are individual runs on a shared server. See [live measurements](LIVE_PERFORMANCE.md) for finalization latency, errors and reproducible commands.
+
+In six earlier paired rounds on the same recordings, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. A separate [AVX2 fallback check](PERFORMANCE.md#avx2-fallback) on four of those clips reached 1.164× offline and 1.107× streaming. See [measurements and limitations](PERFORMANCE.md).
 
 [NuGet preview](PACKAGING.md) · [CPU tuning and optional CUDA](HARDWARE.md) · [Model startup and caching](STARTUP.md) · [Beam search](BEAM.md)
 
