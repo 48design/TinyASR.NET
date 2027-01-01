@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 
-static class SpeechReport
+static partial class SpeechReport
 {
     readonly record struct Key(int Round, string Recording, bool Live, string Engine);
 
@@ -12,6 +12,11 @@ static class SpeechReport
         var clips = new List<string>();
         using var rows = File.ReadLines(path).GetEnumerator();
         if (!rows.MoveNext()) throw new InvalidDataException("Empty timing file");
+        if (rows.Current.StartsWith("round\tclip\tengine\ttotal_us\t", StringComparison.Ordinal))
+        {
+            ReportLive(rows, references);
+            return;
+        }
         bool raw = rows.Current.StartsWith("round\tclip\tengine\tlive\tms\t");
         if (!raw && !rows.Current.StartsWith("round\trecording\tmode\tengine\telapsed_ms\t"))
             throw new InvalidDataException("Expected --compare output or the pooled timing format.");

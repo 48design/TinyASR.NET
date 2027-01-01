@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="recognition/TinyAsr.csproj" />
+  <Project Path="livebench/LiveBench.csproj" />
   <Project Path="cli/Transcribe.csproj" />
   <Project Path="audio/TinyAsr.Audio.csproj" />
   <Project Path="src/TinyAsr.Int4.csproj" />
