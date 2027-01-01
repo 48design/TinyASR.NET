@@ -50,7 +50,7 @@ public sealed partial class Recognizer : IDisposable
         return decoder?.GetWords(pcm.Length) ?? [];
     }
 
-    string Run(ReadOnlySpan<float> pcm, int beamWidth, out Decoder? decoder, bool assessTurn = false, ContextGraph? graph = null)
+    string Run(ReadOnlySpan<float> pcm, int beamWidth, out Decoder? decoder, bool assessTurn = false, ContextGraph? graph = null, LiveFeatures? cache = null)
     {
         decoder = null;
         ObjectDisposedException.ThrowIf(disposed, this);
@@ -60,11 +60,18 @@ public sealed partial class Recognizer : IDisposable
         if (n < 16) return "";
         if (n > 3000) throw new ArgumentException("Use streaming for clips over 30 seconds.");
         weights.BeginPass(n);
-        var features = new float[n * 80];
-        for (int i = 0; i < n; i++) mel.Frame(pcm, i, features.AsSpan(i * 80));
         decoder = new Decoder(weights, lang);
-        var encoded = weights.IsZap ? new ZapEncoder(weights, lang).Encode(features, 0, 0)
-            : new Encoder(weights, lang, false).Encode(features);
+        Tensor encoded;
+        if (cache != null && !weights.IsZap)
+            encoded = new Encoder(weights, lang, false).Encode(cache.Features(mel, pcm, n), cache);
+        else
+        {
+            var features = weights.Rent(n * 80);
+            for (int i = 0; i < n; i++) mel.Frame(pcm, i, features.AsSpan(i * 80));
+            encoded = weights.IsZap ? new ZapEncoder(weights, lang).Encode(features, 0, 0)
+                : new Encoder(weights, lang, false).Encode(features);
+            weights.Return(features);
+        }
         if (beamWidth > 1) return decoder.Search(encoded, beamWidth, graph, assessTurn);
         decoder.Decode(encoded, assessTurn);
         return decoder.Text;
@@ -76,9 +83,10 @@ public sealed partial class Recognizer : IDisposable
     public sealed class Session
     {
         readonly Recognizer owner;
-        readonly Encoder encoder;
+        internal readonly Encoder encoder;
         internal readonly Decoder decoder;
-        readonly List<float> audio = [];
+        readonly AudioRing audio = new(32000);
+        static readonly float[] Silence = new float[16000];
         int start;
         long samples;
         public Word[] GetWords() => decoder.GetWords(samples);
@@ -107,7 +115,7 @@ public sealed partial class Recognizer : IDisposable
             while (!pcm.IsEmpty)
             {
                 int count = Math.Min(16000, pcm.Length);
-                audio.AddRange(pcm[..count]);
+                audio.Append(pcm[..count]);
                 pcm = pcm[count..];
                 Process(false);
             }
@@ -118,11 +126,11 @@ public sealed partial class Recognizer : IDisposable
             while (LogMel.FrameCount(audio.Count, final) >= start + step + 13)
             {
                 var feat = features;
-                for (int i = start == 0 ? 0 : 13; i < step + 13; i++) owner.mel.Frame(CollectionsMarshal.AsSpan(audio), start + i, feat.AsSpan(i * 80));
+                for (int i = start == 0 ? 0 : 13; i < step + 13; i++) owner.mel.Frame(audio.Window, start + i, feat.AsSpan(i * 80));
                 if (zap == null) decoder.Decode(encoder.Encode(feat));
                 else ProcessZap();
                 feat.AsSpan(step * 80).CopyTo(feat);
-                audio.RemoveRange(0, (start + step - 1) * 160);
+                audio.Advance((start + step - 1) * 160);
                 start = 1;
             }
         }
@@ -142,7 +150,7 @@ public sealed partial class Recognizer : IDisposable
 
         public string Finish()
         {
-            if (!closed) { Push(new float[16000]); samples -= 16000; Process(true); closed = true; }
+            if (!closed) { Push(Silence); samples -= 16000; Process(true); encoder.ReleaseHistory(); closed = true; }
             return Text;
         }
     }
@@ -223,9 +231,9 @@ internal sealed partial class Decoder
         pred = w.Linear("joiner.decoder_proj", y);
         w.Return(y);
     }
-    public void Decode(float[] enc, bool assessTurn = false)
+    public void Decode(Tensor enc, bool assessTurn = false)
     {
-        var ep = w.Linear("joiner.encoder_proj", enc);
+        var ep = w.Project("joiner.encoder_proj", enc);
         var joint = w.Rent(512);
         var allowed = w.Allowed[lang];
         bool tdt = w.HasDuration;

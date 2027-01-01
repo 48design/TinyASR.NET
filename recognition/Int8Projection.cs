@@ -12,13 +12,14 @@ internal sealed class Int8Projection
     readonly byte[] panels;
     readonly float[] scales;
 
-    internal Int8Projection(byte[] weights, float[] scales, int inputs, bool conv3 = false)
+    internal Int8Projection(byte[] weights, float[] scales, int inputs, bool conv3 = false, bool prepacked = false)
     {
         k = inputs;
         n = scales.Length;
         if ((k & 7) != 0 || k is <= 0 or > 4096 || n % 16 != 0 || (long)n * k != weights.Length || (conv3 && k % 9 != 0))
             throw new InvalidDataException("Invalid INT8 projection dimensions");
         this.scales = scales;
+        if (prepacked) { panels = weights; return; }
         if (conv3)
         {
             // Im2col copies three neighboring pixels in one pass. Change CHW to HWC once.
@@ -41,6 +42,12 @@ internal sealed class Int8Projection
         for (int j = 0; j < n; j++)
             for (int i = 0; i < k; i++)
                 panels[(j / 16) * 16 * k + i / 4 * 64 + j % 16 * 4 + i % 4] = (byte)(weights[j * k + i] ^ 128);
+    }
+
+    internal void WritePacked(Stream stream)
+    {
+        stream.Write(panels);
+        stream.Write(MemoryMarshal.AsBytes(scales.AsSpan()));
     }
 
     static float Quantize(ref float x, ref int dst, int width, out int offset)

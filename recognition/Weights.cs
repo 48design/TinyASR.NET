@@ -1,6 +1,7 @@
 // Adapted from TinyASR model.rs, Apache-2.0.
 using System.IO.Compression;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Text;
 using TinyAsr.Int4;
 
@@ -10,7 +11,7 @@ internal sealed partial class Weights : IDisposable
 {
     internal readonly Dictionary<string, int> Config = [];
     internal readonly Dictionary<string, string> Text = [];
-    internal readonly string[] Pieces;
+    internal string[] Pieces { get; private set; } = [];
     readonly Dictionary<string, float[]> values = [];
     readonly Dictionary<string, (int Rows, int Width)> shapes = [];
     readonly Dictionary<string, FloatPanels> panels = [];
@@ -19,17 +20,38 @@ internal sealed partial class Weights : IDisposable
     readonly Dictionary<int, Int4Workspace> buffers = [];
     internal float[] this[string name] => values[name];
 
-    internal Weights(string path, int threads = 1)
+    private Weights(int threads, HardwareOptions? hardware)
     {
         if (threads is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(threads));
         maxThreads = threads;
+        ConfigureHardware(hardware);
+    }
+
+    internal Weights(string path, int threads = 1, HardwareOptions? hardware = null) : this(threads, hardware)
+    {
         using var file = File.OpenRead(path);
-        using Stream source = path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase) ? new GZipStream(file, CompressionMode.Decompress) : file;
-        using var r = new BinaryReader(source);
+        LoadTzf(file, path, hardware?.Accelerator != null);
+    }
+
+    void LoadTzf(FileStream file, string path, bool device)
+    {
+        try
+        {
+            using Stream source = path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
+                ? new BufferedStream(new GZipStream(file, CompressionMode.Decompress, leaveOpen: true), 65536)
+                : new BufferedStream(file, 65536);
+            ReadTzf(source, device);
+        }
+        catch { Dispose(); throw; }
+    }
+
+    void ReadTzf(Stream source, bool device)
+    {
+        using var r = new BinaryReader(source, Encoding.UTF8, leaveOpen: true);
         long pos = 0;
         int Num() { pos += 4; return r.ReadInt32(); }
         int Byte() { pos++; return r.ReadByte(); }
-        string Name() { int n = r.ReadUInt16(); pos += 2 + n; return Encoding.UTF8.GetString(r.ReadBytes(n)); }
+        string Name() { int n = r.ReadUInt16(); pos += 2 + n; return ReadName(source, n); }
         void Align() { while (pos % 4 != 0) Byte(); }
         int Count(int max) { int n = Num(); return (uint)n <= max ? n : throw new InvalidDataException("Invalid count"); }
         int magic = Num();
@@ -39,6 +61,107 @@ internal sealed partial class Weights : IDisposable
         for (int i = Count(4096); i > 0; i--) Config.Add(Name(), Num());
         if (version >= 3)
             for (int i = Count(4096); i > 0; i--) Text.Add(Name(), Name());
+        ValidateConfig();
+        byte[] scratch = [];
+        for (int i = Count(20000); i > 0; i--)
+        {
+            string key = Name();
+            int type = version == 1 ? 0 : Byte(), rank = Byte(), n = rank > 0 ? Count(65536) : 1, k = 1;
+            for (int j = 1; j < rank; j++) k = checked(k * Count(65536));
+            if (n == 0 || k == 0 || (long)n * k > 32000000) throw new InvalidDataException();
+            shapes.Add(key, (n, k));
+            if (type == 0)
+            {
+                Align();
+                float[] a = ReadFloats(source, n * k);
+                pos += 4 * a.Length;
+                StoreFloat(key, n, k, a);
+                continue;
+            }
+            int bits = Byte(), g = Count(65536), half = Byte();
+            if (type != 1 || bits is not (4 or 8) || g == 0 || half > 1) throw new InvalidDataException();
+            int ng = (k + g - 1) / g, stride = g * ng;
+            if ((long)n * stride > 64000000) throw new InvalidDataException();
+            Align();
+            int size = (n * stride * bits + 7) / 8;
+            // INT4 is repacked before reading the next tensor. Only INT8 may
+            // retain its source array in the portable fallback.
+            if (bits == 4 && scratch.Length < size)
+                scratch = GC.AllocateUninitializedArray<byte>((int)BitOperations.RoundUpToPowerOf2((uint)size));
+            var bytes = bits == 4 ? scratch : GC.AllocateUninitializedArray<byte>(size);
+            source.ReadExactly(bytes.AsSpan(0, size));
+            pos += size;
+            Align();
+            float[] scales = ReadFloats(source, n * ng, half == 1);
+            pos += (half == 1 ? 2 : 4) * scales.Length;
+            sbyte Code(int j) => bits == 8 ? (sbyte)bytes[j] : (sbyte)(((bytes[j / 2] >> (4 * (j % 2))) & 15) - 8);
+            if (bits == 8 && k == g && n > 0 && k % 16 == 0 && k <= 4096 && n % 16 == 0 && (key.StartsWith("encoder_embed.conv") || key.StartsWith("decoder.lstm") || key == "joiner.encoder_proj.weight" || key == "joiner.decoder_proj.weight"))
+            {
+                int8.Add(key, new(bytes, scales, k, key is "encoder_embed.conv.7.weight" or "encoder_embed.conv.4.weight"));
+                continue;
+            }
+            if (rank == 2 && bits == 4 && g == 64 && k == stride && !key.EndsWith(".proj.weight") && !key.EndsWith(".rel_pos.weight") && (key.StartsWith("encoder.") || key.StartsWith("eou_head.")) && key.EndsWith(".weight"))
+            {
+                packed.Add(key, Int4Matrix.FromTzf(n, k, bytes.AsSpan(0, size), scales));
+                if (device)
+                {
+                    var codes = new sbyte[k * n];
+                    for (int j = 0; j < codes.Length; j++) codes[j] = Code(j);
+                    RegisterDevice(packed[key], n, k, g, codes, scales);
+                }
+                if (!buffers.ContainsKey(k)) buffers.Add(k, new(k, g));
+            }
+            else
+            {
+                float[] a = new float[n * k];
+                for (int j = 0; j < n; j++)
+                    for (int c = 0; c < k; c++)
+                        a[j * k + c] = Code(j * stride + c) * scales[j * ng + c / g];
+                StoreFloat(key, n, k, a);
+            }
+        }
+        Pieces = new string[Count(65536)];
+        for (int i = 0; i < Pieces.Length; i++) Pieces[i] = Name();
+        ConfigureLanguages();
+    }
+
+    static string ReadName(Stream source, int length)
+    {
+        Span<byte> data = length <= 256 ? stackalloc byte[length] : new byte[length];
+        source.ReadExactly(data);
+        return Encoding.UTF8.GetString(data);
+    }
+
+    static float[] ReadFloats(Stream source, int count, bool half = false)
+    {
+        float[] result = GC.AllocateUninitializedArray<float>(count);
+        if (!half)
+        {
+            source.ReadExactly(MemoryMarshal.AsBytes(result.AsSpan()));
+            if (!BitConverter.IsLittleEndian)
+                ReverseFloats(result);
+            return result;
+        }
+
+        // Load half values into the upper half of the same allocation. Forward
+        // expansion can only overwrite a value after it has already been read.
+        Span<Half> values = MemoryMarshal.Cast<float, Half>(result.AsSpan())[count..];
+        source.ReadExactly(MemoryMarshal.AsBytes(values));
+        if (!BitConverter.IsLittleEndian)
+            foreach (ref var word in MemoryMarshal.Cast<Half, ushort>(values))
+                word = System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(word);
+        for (int i = 0; i < count; i++) result[i] = (float)values[i];
+        return result;
+
+        static void ReverseFloats(Span<float> values)
+        {
+            foreach (ref var word in MemoryMarshal.Cast<float, uint>(values))
+                word = System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(word);
+        }
+    }
+
+    private void ValidateConfig()
+    {
         if (Chunk is not (16 or 32) || Left is < 0 or > 1024 || Left % Chunk != 0 ||
             Config["context"] is < 1 or > 16 || Config.GetValueOrDefault("dec_conv2_k") is < 0 or > 16 ||
             Config.GetValueOrDefault("dec_conv2_k") > Config["context"])
@@ -54,61 +177,6 @@ internal sealed partial class Weights : IDisposable
                     Config["pos_head_dim." + stack] != 4 || Config["value_head_dim." + stack] != 12)
                     throw new NotSupportedException("Unsupported Zipformer stack.");
         }
-        for (int i = Count(20000); i > 0; i--)
-        {
-            string key = Name();
-            int type = version == 1 ? 0 : Byte(), rank = Byte(), n = rank > 0 ? Count(65536) : 1, k = 1;
-            for (int j = 1; j < rank; j++) k = checked(k * Count(65536));
-            if (n == 0 || k == 0 || (long)n * k > 32000000) throw new InvalidDataException();
-            shapes.Add(key, (n, k));
-            if (type == 0)
-            {
-                Align();
-                float[] a = new float[n * k];
-                for (int j = 0; j < a.Length; j++) a[j] = BitConverter.Int32BitsToSingle(Num());
-                StoreFloat(key, n, k, a);
-                continue;
-            }
-            int bits = Byte(), g = Count(65536), half = Byte();
-            if (type != 1 || bits is not (4 or 8) || g == 0 || half > 1) throw new InvalidDataException();
-            int ng = (k + g - 1) / g, stride = g * ng;
-            if ((long)n * stride > 64000000) throw new InvalidDataException();
-            Align();
-            int size = (n * stride * bits + 7) / 8;
-            var bytes = r.ReadBytes(size); pos += size;
-            if (bytes.Length != size) throw new EndOfStreamException();
-            Align();
-            float[] scales = new float[n * ng];
-            for (int j = 0; j < scales.Length; j++)
-            {
-                scales[j] = half == 1 ? (float)r.ReadHalf() : r.ReadSingle();
-                pos += half == 1 ? 2 : 4;
-            }
-            sbyte Code(int j) => bits == 8 ? (sbyte)bytes[j] : (sbyte)(((bytes[j / 2] >> (4 * (j % 2))) & 15) - 8);
-            if (bits == 8 && k == g && n > 0 && k % 16 == 0 && k <= 4096 && n % 16 == 0 && (key.StartsWith("encoder_embed.conv") || key.StartsWith("decoder.lstm") || key == "joiner.encoder_proj.weight" || key == "joiner.decoder_proj.weight"))
-            {
-                int8.Add(key, new(bytes, scales, k, key is "encoder_embed.conv.7.weight" or "encoder_embed.conv.4.weight"));
-                continue;
-            }
-            if (rank == 2 && bits == 4 && g == 64 && k == stride && !key.EndsWith(".proj.weight") && !key.EndsWith(".rel_pos.weight") && (key.StartsWith("encoder.") || key.StartsWith("eou_head.")) && key.EndsWith(".weight"))
-            {
-                var codes = new sbyte[k * n];
-                for (int j = 0; j < codes.Length; j++) codes[j] = Code(j);
-                packed.Add(key, new(n, k, g, codes, scales));
-                if (!buffers.ContainsKey(k)) buffers.Add(k, new(k, g));
-            }
-            else
-            {
-                float[] a = new float[n * k];
-                for (int j = 0; j < n; j++)
-                    for (int c = 0; c < k; c++)
-                        a[j * k + c] = Code(j * stride + c) * scales[j * ng + c / g];
-                StoreFloat(key, n, k, a);
-            }
-        }
-        Pieces = new string[Count(65536)];
-        for (int i = 0; i < Pieces.Length; i++) Pieces[i] = Name();
-        ConfigureLanguages();
     }
 
     void StoreFloat(string key, int n, int k, float[] data)
@@ -188,6 +256,7 @@ internal sealed partial class Weights : IDisposable
         if (layer.Int8 is { } quantized) quantized.Run(x.Span, y.Span, bias);
         else if (layer.Int4 is { } matrix)
         {
+            if (TryDevice(matrix, x, bias, y, m)) return;
             if (SplitRows(m, layer.N, layer.K)) MultiplyRows(layer, x.Data, y.Data, m);
             else matrix.Multiply(x.Span, bias, y.Span, buffers[layer.K]);
         }
@@ -198,7 +267,9 @@ internal sealed partial class Weights : IDisposable
 
     public void Dispose()
     {
+        DisposeDevice();
         attention = [];
+        beamWorkspace = null;
         inputGates.Clear();
         foreach (var team in workers.Values) foreach (var scratch in team) scratch.Dispose();
         workers.Clear();

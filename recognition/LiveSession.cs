@@ -8,6 +8,10 @@ namespace TinyAsr;
 public sealed record LiveOptions
 {
     public int BeamWidth { get; init; } = 4;
+    /// <summary>Minimum spacing for mid-sentence corrections. Pauses can trigger an earlier pass.</summary>
+    public TimeSpan RefreshInterval { get; init; } = TimeSpan.FromSeconds(3.2);
+    /// <summary>Complete an interrupted utterance from the causal stream. May change the last words.</summary>
+    public bool FastFinish { get; init; }
     public bool LowCpu { get; init; }
     public Func<double>? Clock { get; init; }
     public double? DecodeRtf { get; init; }
@@ -42,7 +46,11 @@ public sealed partial class Recognizer
         readonly SpeechDetector detector;
         readonly Writing writing;
         readonly float[] partialFrame = new float[FrameSize];
-        readonly List<float> audio = [];
+        readonly AudioRing audio = new(30 * 16000);
+        readonly LiveFeatures cache = new();
+        readonly List<long> frameMap = new(750);
+        internal int ReusedMelFrames => cache.ReusedMelFrames;
+        internal int ReusedEmbeddingRows => cache.ReusedEmbeddingRows;
         readonly List<bool> voiced = [];
         readonly List<LiveEvent> events = [];
         readonly List<Word> committed = [];
@@ -53,7 +61,9 @@ public sealed partial class Recognizer
         int leftContext;
         bool closed, speaking, spoke, endTurn, unfinished, dirty, skipStream, ended = true;
         double gap, streamSeconds;
-        string? displayed;
+        string[]? shownOpen, shownTail;
+        readonly int refresh;
+        int lastBeam;
         public string Language => model.weights.Languages[model.lang];
 
         internal LiveSession(Recognizer model, SpeechDetector detector, LiveOptions options)
@@ -61,6 +71,9 @@ public sealed partial class Recognizer
             if (options.BeamWidth is < 1 or > 16) throw new ArgumentOutOfRangeException(nameof(options.BeamWidth));
             if (options.DecodeRtf is double rtf && (!double.IsFinite(rtf) || rtf < 0))
                 throw new ArgumentOutOfRangeException(nameof(options.DecodeRtf));
+            if (options.RefreshInterval < TimeSpan.Zero || options.RefreshInterval > TimeSpan.FromSeconds(25))
+                throw new ArgumentOutOfRangeException(nameof(options.RefreshInterval));
+            refresh = (int)Math.Ceiling(options.RefreshInterval.TotalSeconds * FramesPerSecond);
             this.model = model;
             this.detector = detector;
             this.options = options;
@@ -103,6 +116,8 @@ public sealed partial class Recognizer
             return Drain();
         }
 
+        bool RequiresFinalPass => dirty || lastBeam != options.BeamWidth || (decodedAt != pos && decodedAt < pos - quiet + 8);
+
         public LiveEvent[] Finish()
         {
             if (closed) return [];
@@ -112,20 +127,53 @@ public sealed partial class Recognizer
                 Array.Clear(partialFrame, filled, FrameSize - filled);
                 Frame(filled);
             }
-            if (!skipStream) stream.Finish();
-            Redecode(true);
+            if (spoke && RequiresFinalPass)
+            {
+                if (options.FastFinish && !skipStream && graph == null && !model.HasTurnHead)
+                    FinishStreamTail();
+                else Redecode(true);
+            }
             if (open.Count != 0 && CanClose(open[^1].Text) && AssessTurn(true) is float p)
                 open[^1] = open[^1] with { Text = Close(open[^1].Text, p > .5f) };
             Freeze(open.Count, pos, 0);
-            streamTokens.Clear();
+            ClearTail();
             Display();
             ReplaceParagraphs();
+            stream.encoder.ReleaseHistory();
             return Drain();
+        }
+
+        void FinishStreamTail()
+        {
+            stream.Finish();
+            streamTokens.AddRange(stream.decoder.LiveTokens);
+            var tail = Tail();
+            // The last full-context word can be a guess about a clipped syllable.
+            // Find an earlier shared word near the cut before joining the streams.
+            for (int i = open.Count - 1; i >= 0 && open[i].End >= decodedAt - 25; i--)
+            {
+                if (open[i].Key.Length == 0) continue;
+                int best = -1;
+                long distance = 10;
+                for (int j = parsed.Count - 1; j >= 0 && parsed[j].End >= open[i].End - 9; j--)
+                {
+                    long delta = Math.Abs(parsed[j].End - open[i].End);
+                    if (delta >= distance || parsed[j].Key != open[i].Key || parsed[j].First < openStart) continue;
+                    best = j;
+                    distance = delta;
+                }
+                if (best < 0 || best + 1 == parsed.Count) continue;
+                if (i < open.Count - 1 && parsed[^1].End < open[^1].End) break;
+                open.RemoveRange(i, open.Count - i);
+                for (int j = best; j < parsed.Count; j++) open.Add(parsed[j]);
+                return;
+            }
+            open.AddRange(tail);
         }
 
         void Frame(int count)
         {
-            audio.AddRange(partialFrame.AsSpan());
+            audio.Append(partialFrame);
             pos++;
             bool changed = false;
             if (!skipStream)
@@ -144,14 +192,14 @@ public sealed partial class Recognizer
                 if (pos >= 25 && streamSeconds * 25 > .55 * pos)
                 {
                     skipStream = changed = true;
-                    streamTokens.Clear();
+                    ClearTail();
                 }
             }
 
             while (vadSamples + 512 <= pos * FrameSize)
             {
                 int offset = (int)(vadSamples - origin * FrameSize);
-                float p = detector.Probability(CollectionsMarshal.AsSpan(audio).Slice(offset, 512));
+                float p = detector.Probability(audio.Window.Slice(offset, 512));
                 speaking = p > (speaking ? model.VadOff : model.VadOn);
                 vadSamples += 512;
             }
@@ -194,7 +242,8 @@ public sealed partial class Recognizer
             dirty |= streamTokens.Count > observedTokens;
             bool onset = speaking && voiced.LastIndexOf(false) >= Math.Max(0, voiced.Count - 5);
             long interval = pos - decodedAt;
-            if (dirty && !onset && interval >= gap && (quiet >= 8 || interval >= (options.LowCpu ? 16 : 8)))
+            int minFrames = Math.Max(skipStream ? 0 : refresh, options.LowCpu ? 16 : 8);
+            if (!closed && dirty && !onset && interval >= gap && (quiet >= 8 || interval >= minFrames))
             {
                 Redecode(false);
                 changed = true;
@@ -205,7 +254,7 @@ public sealed partial class Recognizer
                 else { openStart = pos - 25; Trim(); }
                 changed = true;
             }
-            if (changed || displayed == null) Display();
+            if (changed || shownOpen == null) Display();
         }
 
         float? AssessTurn(bool final)
@@ -213,7 +262,7 @@ public sealed partial class Recognizer
             if (!model.HasTurnHead) return null;
             int pad = final ? Math.Max(0, 6 - quiet) : 0;
             long from = Math.Max(Math.Max(origin, turnStart), pos - (options.LowCpu ? 250 : 750) + pad);
-            var input = CollectionsMarshal.AsSpan(audio)[((int)(from - origin) * FrameSize)..];
+            var input = audio.Window[((int)(from - origin) * FrameSize)..];
             if (pad > 0)
             {
                 var padded = new float[input.Length + pad * FrameSize];
@@ -232,13 +281,17 @@ public sealed partial class Recognizer
             long keep = Math.Max(origin, openStart - 100);
             int frames = (int)(keep - origin);
             if (frames == 0) return;
-            audio.RemoveRange(0, frames * FrameSize);
+            audio.Advance(frames * FrameSize);
             voiced.RemoveRange(0, frames);
             origin = keep;
             int remove = streamTokens.FindIndex(x => x.Frame >= keep);
             if (remove < 0) remove = streamTokens.Count;
             while (remove > 0 && remove < streamTokens.Count && !model.weights.Pieces[streamTokens[remove].Token].StartsWith('▁')) remove--;
-            streamTokens.RemoveRange(0, remove);
+            if (remove != 0)
+            {
+                streamTokens.RemoveRange(0, remove);
+                InvalidateTail();
+            }
             observedTokens = Math.Max(0, observedTokens - remove);
         }
     }

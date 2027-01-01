@@ -8,6 +8,8 @@ Run Zipformer or Zapformer speech recognition on the CPU, stream microphone samp
 
 In six paired rounds on **12 German recordings from nine speakers**, C# reached **1.161× the Rust throughput offline** and **1.086× in greedy streaming**. Offline word error rate was 10.34% for both. The benchmark used a single core of a shared AVX-512 server and did not time voice detection or the adaptive second pass. A separate [AVX2 fallback check](PERFORMANCE.md#avx2-fallback) on four of those clips reached 1.164× offline and 1.107× streaming. See [measurements and limitations](PERFORMANCE.md).
 
+[NuGet preview](PACKAGING.md) · [CPU tuning and optional CUDA](HARDWARE.md) · [Model startup and caching](STARTUP.md) · [Beam search](BEAM.md)
+
 ## Choose an API
 
 | Input and goal | Entry point |
@@ -20,7 +22,7 @@ In six paired rounds on **12 German recordings from nine speakers**, C# reached 
 
 ## Recognize German speech
 
-Use [the tested fr-de.tzf.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/fr-de.tzf.gz). Keep the file compressed or decompress it to fr-de.tzf. Reference `recognition/TinyAsr.csproj` and provide 16 kHz mono floating-point PCM in the range −1 to 1. Load trusted model files only. Reuse a recognizer sequentially and use separate instances for concurrent processing.
+Use [the tested fr-de.tzf.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/fr-de.tzf.gz). Keep the file compressed or decompress it to fr-de.tzf. Reference `recognition/TinyAsr.csproj` or install the [locally built CPU package](PACKAGING.md). Provide 16 kHz mono floating-point PCM in the range −1 to 1. Load trusted model files only. Reuse a recognizer sequentially and use separate instances for concurrent processing.
 
 ```csharp
 using TinyAsr;
@@ -93,7 +95,7 @@ The managed API targets the recognition functionality of [upstream API v10](http
 
 ### Threads and memory
 
-The default is one thread. Use `new Recognizer(path, "de", threads: 2)` to parallelize large matrix projections. Most streaming steps stay below the built-in threshold. To use an existing scheduler, pass `parallelFor: (count, run) => Parallel.For(0, count, run)` with a thread count above one. The callback must execute each index once, wait for every task and return synchronously. Do not retain the callback or reenter the recognizer. Use separate recognizers for concurrent calls.
+The default is one thread. Use [HardwareOptions](HARDWARE.md) to calibrate a local worker count for different batch sizes. Use `new Recognizer(path, "de", threads: 2)` to parallelize large matrix projections. Most streaming steps stay below the built-in threshold. To use an existing scheduler, pass `parallelFor: (count, run) => Parallel.For(0, count, run)` with a thread count above one. The callback must execute each index once, wait for every task and return synchronously. Do not retain the callback or reenter the recognizer. Use separate recognizers for concurrent calls.
 
 The isolated INT4 layer has no managed allocations after warm-up. Full recognition still allocates. The encoder reuses buffers across different utterance lengths. See [memory measurements](PERFORMANCE.md#why-change-buffer-reuse).
 

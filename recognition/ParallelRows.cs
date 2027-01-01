@@ -19,6 +19,7 @@ internal sealed partial class Weights
     bool SplitRows(int rows, int n, int k)
     {
         if (maxThreads == 1) return false;
+        if (plan != null) return TuneThreads(rows, n, k) > 1;
         long work = (long)rows * n * k;
         return HostParallelFor == null ? rows >= 64 && work >= 4_194_304
                                        : rows >= 16 && work >= 1_048_576;
@@ -26,11 +27,12 @@ internal sealed partial class Weights
 
     // Split complete rows only. Each concurrent task owns its output slice
     // and its own quantization workspace. Matrix weights remain read-only.
-    void MultiplyRows(Projection layer, float[] x, float[] y, int rows)
+    void MultiplyRows(Projection layer, float[] x, float[] y, int rows, int calibrationThreads = 0)
     {
         int n = layer.N, k = layer.K;
         var host = HostParallelFor;
-        int count = Math.Min(maxThreads, rows / (host == null ? 32 : 8));
+        int count = calibrationThreads > 0 ? calibrationThreads : plan != null ? TuneThreads(rows, n, k)
+            : Math.Min(maxThreads, rows / (host == null ? 32 : 8));
         Int4Workspace[]? team = null;
         if (layer.Int4 != null && !workers.TryGetValue(k, out team))
         {

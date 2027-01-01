@@ -2,6 +2,8 @@
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("TinyAsr")]
+
 namespace TinyAsr.Int4;
 
 public enum Kernel { Auto, Scalar, Avx2, AvxVnni, Avx512, Vector128 }
@@ -17,6 +19,12 @@ public sealed unsafe partial class Int4Matrix : IDisposable
     /// <param name="scales">N × (K / group) weight scales.</param>
     public Int4Matrix(int n, int k, int group, ReadOnlySpan<sbyte> codes,
         ReadOnlySpan<float> scales, Kernel kernel = Kernel.Auto)
+        : this(n, k, group, Validate(n, k, group, codes, scales, kernel))
+    {
+        Pack(codes, scales);
+    }
+
+    private static Kernel Validate(int n, int k, int group, ReadOnlySpan<sbyte> codes, ReadOnlySpan<float> scales, Kernel kernel)
     {
         Int4Workspace.Validate(k, group);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(n);
@@ -25,6 +33,13 @@ public sealed unsafe partial class Int4Matrix : IDisposable
         if (codes.ContainsAnyExceptInRange((sbyte)-8, (sbyte)7))
             throw new ArgumentOutOfRangeException(nameof(codes));
 
+        return kernel;
+    }
+
+    private Int4Matrix(int n, int k, int group, Kernel kernel)
+    {
+        Int4Workspace.Validate(k, group);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(n);
         bool vnni = AvxVnni.IsSupported && Avx2.IsSupported;
         bool wide = AvxVnni.V512.IsSupported && Avx512BW.IsSupported;
         Kernel = kernel switch
@@ -40,10 +55,62 @@ public sealed unsafe partial class Int4Matrix : IDisposable
         };
         (this.n, this.k, this.group, groups) = (n, k, group, k / group);
         width = Kernel == Kernel.Avx512 ? 16 : 8;
-        int padded = (n + width - 1) / width * width;
+        int padded = checked((n + width - 1) / width * width);
         weightBytes = checked(padded * (k / 2));
         storage = new AlignedBuffer(checked((nuint)weightBytes + (nuint)padded * (nuint)groups * 4));
-        Pack(codes, scales);
+    }
+
+    // TZF already stores two unsigned codes per byte. Avoid expanding the entire
+    // layer to signed bytes and applying the zero point a second time.
+    internal static Int4Matrix FromTzf(int n, int k, ReadOnlySpan<byte> bytes, ReadOnlySpan<float> scales)
+    {
+        if (k % 64 != 0 || bytes.Length != (long)n * k / 2 || scales.Length != (long)n * k / 64)
+            throw new InvalidDataException("Invalid INT4 storage.");
+        var matrix = new Int4Matrix(n, k, 64, Kernel.Auto);
+        int width = matrix.width, groups = k / 64;
+        byte* w = (byte*)matrix.storage.DangerousGetHandle();
+        float* sw = (float*)(w + matrix.weightBytes);
+        for (int j = 0; j < n; j++)
+        {
+            int lane = j % width, panel = j - lane;
+            byte* dst = w + panel * (k / 2) + lane * 4;
+            int first = j * (k / 2);
+            for (int t = first; t < first + k / 2; t += 4, dst += width * 4)
+            {
+                int a = bytes[t], b = bytes[t + 1], c = bytes[t + 2], d = bytes[t + 3];
+                dst[0] = (byte)((a & 15) | (c << 4));
+                dst[1] = (byte)((a >> 4) | (c & 240));
+                dst[2] = (byte)((b & 15) | (d << 4));
+                dst[3] = (byte)((b >> 4) | (d & 240));
+            }
+            for (int g = 0; g < groups; g++)
+                sw[panel * groups + g * width + lane] = scales[j * groups + g] / 16f;
+        }
+        GC.KeepAlive(matrix);
+        return matrix;
+    }
+
+    internal static Int4Matrix ReadPacked(Stream input, int rows, int columns)
+    {
+        var matrix = new Int4Matrix(rows, columns, 64, Kernel.Auto);
+        try { matrix.Transfer(input, false); return matrix; }
+        catch { matrix.Dispose(); throw; }
+    }
+
+    internal void WritePacked(Stream output) => Transfer(output, true);
+
+    private void Transfer(Stream stream, bool write)
+    {
+        bool held = false;
+        try
+        {
+            storage.DangerousAddRef(ref held);
+            int length = checked(weightBytes + weightBytes / (group / 8));
+            var span = new Span<byte>((void*)storage.DangerousGetHandle(), length);
+            if (write) stream.Write(span);
+            else stream.ReadExactly(span);
+        }
+        finally { if (held) storage.DangerousRelease(); }
     }
 
     // One lane per output. Low and high nibbles carry consecutive four-element dot products.

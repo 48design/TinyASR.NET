@@ -44,6 +44,7 @@ internal static class SpeechTests
         if (args.Length > 2)
         {
             var detector = new SpeechDetector(args[2]);
+            LiveCacheTests.Run(args[0], pcm, detector);
             LiveTests.Run(model, args[2], pcm);
             RecordingTests.Run(model, args[2], pcm);
             float a = detector.Probability(new float[512]);
@@ -59,6 +60,9 @@ internal static class SpeechTests
             if (segments.Length == 0 || conversation.Finish().Count != 0) throw new Exception("Invalid segments");
         }
         ParallelTests.Run(args[0], pcm);
+        BeamTests.Run(args[0], pcm);
+        PrepackTests.Run(args[0], pcm);
+        HardwareTests.Run(args[0], pcm);
         if (args.Length > 3) ModelTests.Run(args[3], pcm, offline);
         Console.WriteLine("Offline, intermediate streaming text, packet invariance and flush passed.");
     }

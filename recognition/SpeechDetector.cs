@@ -96,17 +96,19 @@ public sealed class SpeechDetector
             }
     }
 
+    readonly float[] window = new float[640], first = new float[516], second = new float[516], column = new float[387];
+
     public void Reset() { Array.Clear(state); Array.Clear(cell); Array.Clear(context); }
     public float Probability(ReadOnlySpan<float> samples)
     {
         if (samples.Length != 512) throw new ArgumentException("Expected 512 samples.");
-        float[] a = new float[640];
+        var a = window;
         context.CopyTo(a, 0);
         samples.CopyTo(a.AsSpan(64));
         samples[^64..].CopyTo(context);
         for (int i = 0; i < 64; i++) a[576 + i] = a[574 - i];
         int frames = 4, ch = 129;
-        float[] x = new float[frames * ch];
+        var x = first;
         for (int i = 0; i < 4; i++)
             for (int j = 0; j < 129; j++)
             {
@@ -117,8 +119,8 @@ public sealed class SpeechDetector
         foreach (var (w, b, stride) in layers)
         {
             int m = (frames - 1) / stride + 1;
-            var col = new float[ch * 3];
-            var y = new float[m * b.Length];
+            var col = column;
+            var y = ReferenceEquals(x, first) ? second : first;
             for (int i = 0; i < m; i++)
             {
                 for (int j = 0; j < 3; j++)

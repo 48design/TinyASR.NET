@@ -1,61 +1,17 @@
 // Adapted from TinyASR model.rs beam_tdt and beam_rnnt, Apache-2.0.
+using System.Runtime.InteropServices;
 using static System.MathF;
 
 namespace TinyAsr;
 
 internal sealed partial class Decoder
 {
-    private Decoder(Decoder source, int id)
+    private static void Normalize(Span<float> logits)
     {
-        w = source.w;
-        lang = source.lang;
-        prev = source.prev;
-        source.context.CopyTo(context, 0);
-        source.h.CopyTo(h, 0);
-        source.cell.CopyTo(cell, 0);
-        Advance(id);
-    }
-
-    private sealed record Emission(int Token, int Frame, Emission? Previous);
-    private sealed record Path(Decoder State, string Tokens, int Pending, float Score, int Context = 0, Emission? Tail = null)
-    {
-        public Path Append(Decoder state, int id, int frame, float score, int context) =>
-            id == 0 ? new(state, Tokens, 0, score, context, Tail)
-                    : new(state, Tokens + (char)id, id, score, context, new(id, frame, Tail));
-    }
-
-    // Alignment paths with the same token prefix have identical decoder state.
-    // The cache only lives for the current search. Paths keep their own times.
-    sealed class StateCache
-    {
-        readonly Dictionary<string, Decoder> states = new(StringComparer.Ordinal);
-
-        internal Decoder Get(Path path)
-        {
-            if (path.Pending == 0) return path.State;
-            if (states.TryGetValue(path.Tokens, out var state)) return state;
-            if (states.Count == 128) states.Clear();
-            return states[path.Tokens] = new Decoder(path.State, path.Pending);
-        }
-    }
-
-    private static void Merge(List<Path> bucket, Path candidate)
-    {
-        for (int j = 0; j < bucket.Count; j++)
-        {
-            var p = bucket[j];
-            if (p.Tokens != candidate.Tokens) continue;
-            float best = Max(p.Score, candidate.Score);
-            bucket[j] = p with { Score = best + Log(1 + Exp(Min(p.Score, candidate.Score) - best)) };
-            return;
-        }
-        bucket.Add(candidate);
-    }
-
-    private static void Normalize(float[] logits)
-    {
-        float max = logits.Max(), sum = 0;
-        foreach (float x in logits) sum += Exp(x - max);
+        float max = float.NegativeInfinity, sum = 0;
+        foreach (float x in logits) max = Max(max, x);
+        foreach (float x in logits)
+            if (!float.IsNegativeInfinity(x)) sum += Exp(x - max);
         float offset = max + Log(sum);
         for (int i = 0; i < logits.Length; i++) logits[i] -= offset;
     }
@@ -75,111 +31,153 @@ internal sealed partial class Decoder
         if (count < top.Length) count++;
     }
 
-    float[] Joint(float[] ep, int frame, float[] joint, Decoder state)
+    // Stable partial selection. Equal scores retain the insertion order used
+    // by the original OrderByDescending(...).Take(width).
+    static Span<Path> Select(List<Path> paths, int width)
     {
-        for (int j = 0; j < joint.Length; j++) joint[j] = Tanh(ep[frame * joint.Length + j] + state.pred[j]);
-        var tokens = w.Linear("joiner.output_linear", joint, lang);
-        var allowed = w.Allowed[lang];
-        for (int id = 1; id < tokens.Length; id++)
-            if (!allowed[id]) tokens[id] = float.NegativeInfinity;
-        Normalize(tokens);
-        return tokens;
+        var all = CollectionsMarshal.AsSpan(paths);
+        int count = Math.Min(width, all.Length);
+        for (int i = 0; i < count; i++)
+        {
+            int best = i;
+            for (int j = i + 1; j < all.Length; j++)
+                if (all[j].Score > all[best].Score) best = j;
+            if (i == best) continue;
+            var path = all[best];
+            all[i..best].CopyTo(all[(i + 1)..]);
+            all[i] = path;
+        }
+        return all[..count];
     }
 
-    // Modified RNN-T beam search keeps the best (hypothesis, token) pairs
-    // across the entire beam. Each surviving pair advances exactly one frame.
-    List<Path> Rnnt(float[] ep, int width, ContextGraph? graph)
+    float[] Joint(Tensor ep, int frame, ReadOnlySpan<Path> paths, BeamWorkspace cache)
     {
-        List<Path> active = [new(this, "", 0, 0)], next = [];
-        var states = new Decoder[width];
+        int length = pred.Length;
+        var joint = w.Rent(length * paths.Length);
+        for (int index = 0; index < paths.Length; index++)
+        {
+            var state = cache.Get(paths[index]);
+            for (int j = 0; j < length; j++)
+                joint[index * length + j] = Tanh(ep[frame * length + j] + state.pred[j]);
+        }
+        return joint;
+    }
+
+    // Excluded tokens contribute exactly zero to the normalizer. Preserve
+    // vocabulary order for the remaining sum, including ties in the top K.
+    static float Offset(ReadOnlySpan<float> tokens, ReadOnlySpan<int> allowed)
+    {
+        float max = float.NegativeInfinity;
+        foreach (int id in allowed)
+            if (tokens[id] > max) max = tokens[id];
+        float sum = 0;
+        foreach (int id in allowed) sum += Exp(tokens[id] - max);
+        return max + Log(sum);
+    }
+
+    List<Path> Rnnt(Tensor ep, int width, ContextGraph? graph, BeamWorkspace cache)
+    {
+        var active = cache.Even;
+        var next = cache.Odd;
+        active.Add(default);
         Span<Candidate> top = stackalloc Candidate[width];
-        var cache = new StateCache();
-        float[] joint = new float[pred.Length];
-        for (int i = 0; i < ep.Length / joint.Length; i++)
+        for (int i = 0; i < ep.Length / pred.Length; i++)
         {
             int count = 0;
+            cache.Compact(0, 0, active);
+            var joint = Joint(ep, i, CollectionsMarshal.AsSpan(active), cache);
+            var batch = w.Linear("joiner.output_linear", joint, lang);
+            w.Return(joint);
             for (int index = 0; index < active.Count; index++)
             {
                 var path = active[index];
-                states[index] = cache.Get(path);
-                var tokens = Joint(ep, i, joint, states[index]);
-                for (int id = 0; id < tokens.Length; id++)
+                var tokens = batch.AsSpan(index * w.Pieces.Length, w.Pieces.Length);
+                float offset = Offset(tokens, cache.Allowed);
+                foreach (int id in cache.Allowed)
                 {
-                    if (float.IsNegativeInfinity(tokens[id])) continue;
                     var (state, bonus) = graph?.Step(path.Context, id) ?? default;
-                    Insert(top, ref count, new(path.Score + tokens[id] + bonus, id, index, state));
+                    Insert(top, ref count, new(path.Score + (tokens[id] - offset) + bonus, id, index, state));
                 }
-                w.Return(tokens);
             }
+            w.Return(batch);
             next.Clear();
             foreach (var (score, id, index, state) in top[..count])
-            {
-                Merge(next, active[index].Append(states[index], id, i, score, state));
-            }
+                cache.Append(next, active[index], id, i, score, state);
             (active, next) = (next, active);
         }
         return active;
     }
 
-    internal string Search(float[] encoded, int width, ContextGraph? context = null, bool assessTurn = false)
+    internal string Search(Tensor encoded, int width, ContextGraph? context = null, bool assessTurn = false)
     {
-        var ep = w.Linear("joiner.encoder_proj", encoded);
-        var finished = w.HasDuration ? Tdt(ep, width, context) : Rnnt(ep, width, context);
+        var ep = w.Project("joiner.encoder_proj", encoded);
+        var cache = w.Beam;
+        cache.Begin(this, w.HasDuration ? ep.Length / pred.Length + 1 : 0);
+        var finished = w.HasDuration ? Tdt(ep, width, context, cache) : Rnnt(ep, width, context, cache);
         w.Return(ep);
-        var best = finished.MaxBy(p => p.Score + (context?.Finish(p.Context) ?? 0))!;
-        for (var node = best.Tail; node != null; node = node.Previous)
-            if (node.Token != 12) emissions.Add((node.Token, node.Frame));
-        emissions.Reverse();
+        cache.Collect(finished, context, emissions);
         if (assessTurn && w.HasTurnHead) TurnProbability = ScoreTurn(encoded);
         w.Return(encoded);
         foreach (var (token, _) in emissions) text.Append(w.Pieces[token].Replace('▁', ' '));
         return Text;
     }
 
-    List<Path> Tdt(float[] ep, int width, ContextGraph? context)
+    List<Path> Tdt(Tensor ep, int width, ContextGraph? context, BeamWorkspace cache)
     {
         int t = ep.Length / pred.Length;
-        var buckets = new List<Path>[t + 1];
-        for (int i = 0; i <= t; i++) buckets[i] = [];
-        buckets[0].Add(new(this, "", 0, 0));
+        cache.Bucket(0).Add(default);
         Span<Candidate> top = stackalloc Candidate[width];
         Span<Candidate> candidates = stackalloc Candidate[width];
-        var cache = new StateCache();
-        float[] joint = new float[pred.Length];
         for (int i = 0; i < t; i++)
         {
-            var current = buckets[i];
-            buckets[i] = [];
+            cache.Compact(i, Math.Min(t, i + cache.Reach));
+            var current = cache.Bucket(i);
             for (int round = 0; round <= 5 && current.Count > 0; round++)
             {
-                List<Path> stay = [];
-                foreach (var path in current.OrderByDescending(p => p.Score).Take(width))
+                var stay = (round & 1) == 0 ? cache.Even : cache.Odd;
+                stay.Clear();
+                var paths = Select(current, width);
+                var joint = Joint(ep, i, paths, cache);
+                var batch = w.Linear("joiner.output_linear", joint, lang);
+                var durations = w.Linear("joiner.duration_linear", joint);
+                w.Return(joint);
+                int reach = cache.Reach = durations.Length / paths.Length;
+                for (int index = 0; index < paths.Length; index++)
                 {
-                    var state = cache.Get(path);
-                    var tokens = Joint(ep, i, joint, state);
-                    var duration = w.Linear("joiner.duration_linear", joint);
+                    var path = paths[index];
+                    var tokens = batch.AsSpan(index * w.Pieces.Length, w.Pieces.Length);
+                    float offset = Offset(tokens, cache.Allowed);
+                    var duration = durations.AsSpan(index * reach, reach);
                     Normalize(duration);
                     int topCount = 0, pairCount = 0;
-                    for (int id = 0; id < tokens.Length; id++)
+                    foreach (int id in cache.Allowed)
                     {
-                        if (float.IsNegativeInfinity(tokens[id])) continue;
-                        var (next, delta) = context?.Step(path.Context, id) ?? default;
-                        Insert(top, ref topCount, new(tokens[id] + delta, id, 0, next));
+                        float score = tokens[id] - offset;
+                        if (context == null)
+                        {
+                            if (topCount < width || score > top[^1].Score)
+                                Insert(top, ref topCount, new(score, id, 0, 0));
+                        }
+                        else
+                        {
+                            var (next, delta) = context.Step(path.Context, id);
+                            Insert(top, ref topCount, new(score + delta, id, 0, next));
+                        }
                     }
                     foreach (var token in top[..topCount])
                         for (int d = token.Id == 0 ? 1 : 0; d < duration.Length; d++)
                             Insert(candidates, ref pairCount, new(path.Score + token.Score + duration[d], token.Id, d, token.Context));
-                    w.Return(tokens);
-                    w.Return(duration);
                     foreach (var (score, id, d, nextState) in candidates[..pairCount])
                     {
-                        var dest = d == 0 && round < 5 ? stay : buckets[Math.Min(t, i + Math.Max(1, d))];
-                        Merge(dest, path.Append(state, id, i, score, nextState));
+                        var dest = d == 0 && round < 5 ? stay : cache.Bucket(Math.Min(t, i + Math.Max(1, d)));
+                        cache.Append(dest, path, id, i, score, nextState);
                     }
                 }
+                w.Return(batch);
+                w.Return(durations);
                 current = stay;
             }
         }
-        return buckets[t];
+        return cache.Bucket(t);
     }
 }

@@ -23,12 +23,12 @@ internal sealed partial class Decoder
         foreach (var (token, _) in source.emissions) Advance(token, output);
     }
 
-    private float ScoreTurn(float[] encoded)
+    private float ScoreTurn(Tensor encoded)
     {
         int width = w.Config.GetValueOrDefault("decoder_dim", 512);
         int frames = Math.Min(TurnFrames, encoded.Length / 512);
         var tail = w.Rent(frames * 512);
-        encoded.AsSpan(encoded.Length - tail.Length).CopyTo(tail);
+        encoded.Span[^tail.Length..].CopyTo(tail);
         var hidden = w.Linear("eou_head.e.0", tail);
         w.Return(tail);
         Gelu(hidden);

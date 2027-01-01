@@ -21,7 +21,7 @@ internal sealed partial class Weights
     internal float[] AttentionBuffer(int count)
     {
         if (attention.Length < count)
-            attention = GC.AllocateUninitializedArray<float>(count);
+            attention = GC.AllocateUninitializedArray<float>((int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)count));
         return attention;
     }
 
@@ -68,18 +68,21 @@ internal sealed partial class Weights
         int limit = current == embedding ? Capacity / 2 : Capacity;
         if (buffer.Length > limit - retained)
         {
-            // Evict old tensor shapes once the current layer needs the space.
-            foreach (var (size, buffers) in idle)
+            // Exact shapes are less likely to recur than power-of-two buckets.
+            for (int pass = 0; pass < 2 && buffer.Length > limit - retained; pass++)
             {
-                if (size < 8192) continue;
-                retained -= size * buffers.Count;
-                buffers.Clear();
-                if (retained + buffer.Length <= limit * 3 / 4) break;
+                foreach (var (size, buffers) in idle)
+                {
+                    if (size < 8192 || pass == 0 && System.Numerics.BitOperations.IsPow2(size)) continue;
+                    retained -= size * buffers.Count;
+                    buffers.Clear();
+                    if (retained + buffer.Length <= limit * 3 / 4) break;
+                }
             }
             if (buffer.Length > limit - retained) return;
         }
         if (!idle.TryGetValue(buffer.Length, out var stack)) idle[buffer.Length] = stack = new();
-        if (stack.Count >= 6) return;
+        if (stack.Count >= (current == streaming ? 48 : 6)) return;
         retained += buffer.Length;
         stack.Push(buffer);
     }

@@ -117,31 +117,33 @@ internal sealed partial class Encoder
             }
     }
 
-    float[] Embed(float[] feats)
+    Tensor Embed(ReadOnlySpan<float> feats, LiveFeatures? cache)
     {
         const int block = 48;
         int count = (feats.Length / 80 - 7) / 2;
         if (live || count <= block) return EmbedBlock(feats);
-        var all = w.Rent(count * 192);
+        var all = w.Temporary(count * 192);
+        int reused = cache?.RestoreRows(all.Span, block) ?? 0;
         w.UseEmbeddingPool(true);
-        for (int first = 0; first < count; first += block)
+        for (int first = reused; first < count; first += block)
         {
             int length = Math.Min(block, count - first);
             int begin = Math.Max(first - 3, 0), end = Math.Min(first + length + 3, count);
             // Keep the first and final tiles the same size as interior tiles
             // when only a few extra rows are needed for alignment.
-            if (count >= block + 6 && end - begin >= block - 8)
+            if (count >= block + 6)
             {
                 if (begin == 0) end = block + 6;
                 else if (end == count) begin = count - block - 6;
             }
             // ConvNeXt needs three neighboring frames on either side. Each output
             // of the strided front end covers nine mel frames and advances by two.
-            var result = EmbedBlock(feats.AsSpan(160 * begin, (2 * (end - begin) + 7) * 80));
-            result.AsSpan((first - begin) * 192, length * 192).CopyTo(all.AsSpan(first * 192));
+            var result = EmbedBlock(feats.Slice(160 * begin, (2 * (end - begin) + 7) * 80));
+            result.AsSpan((first - begin) * 192, length * 192).CopyTo(all.Span[(first * 192)..]);
             w.Return(result);
         }
         w.UseEmbeddingPool(false);
+        cache?.SaveRows(all.Span, reused);
         return all;
     }
 

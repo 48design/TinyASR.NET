@@ -28,6 +28,27 @@ internal static class LiveTests
             throw new Exception("Stale partial after finish");
         if (events.OfType<LiveEvent.Eou>().Any(e => !float.IsFinite(e.Probability) || e.Probability is < 0 or > 1))
             throw new Exception("Invalid EOU score");
+        Word[] Fast(int packet)
+        {
+            var session = model.StartLive(vadPath, new LiveOptions { FastFinish = true, DecodeRtf = .1 });
+            var result = new List<Word>();
+            void Collect(LiveEvent[] batch)
+            {
+                foreach (var e in batch)
+                    if (e is LiveEvent.Commit(var ws)) result.AddRange(ws);
+            }
+            int n = Math.Min(89557, pcm.Length);
+            for (int i = 0; i < n; i += packet)
+                Collect(session.Push(pcm.AsSpan(i, Math.Min(packet, n - i))));
+            Collect(session.Finish());
+            if (session.Finish().Length != 0 || result.Count == 0) throw new Exception("Invalid fast finish.");
+            for (int i = 0; i < result.Count; i++)
+                if (result[i].End < result[i].Start || result[i].End.Ticks > n * 625L ||
+                    i > 0 && result[i].Start < result[i - 1].End)
+                    throw new Exception("Invalid fast finish timestamps.");
+            return result.ToArray();
+        }
+        if (!Fast(701).SequenceEqual(Fast(1600))) throw new Exception("Packet size affected fast finish.");
         Console.WriteLine($"Live recognition produced {words.Length} committed words and cleared partial text.");
     }
 }

@@ -10,7 +10,7 @@ namespace TinyAsr;
 internal sealed partial class Encoder
 {
     readonly Dictionary<(int Frames, int Left), float[]> positions = [];
-    readonly Dictionary<(string Layer, int Frames), float[]> projectedPositions = [];
+    readonly Dictionary<(string Layer, int Frames), Tensor> projectedPositions = [];
     float[] attentionScratch = [];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -95,24 +95,24 @@ internal sealed partial class Encoder
         return pe;
     }
 
-    float[] Attention(string p, Tensor x, int t, int h, float[] pe, int l)
+    float[] Attention(EncoderLayerKeys layer, Tensor x, int t, int h, float[] pe, int l)
     {
-        var y = w.Project(p + ".in_proj", x);
+        var y = w.Project(layer.Attention, x);
         bool reuse = live && l == left;
-        if (!reuse || !projectedPositions.TryGetValue((p, t), out var pos))
+        if (!reuse || !projectedPositions.TryGetValue((layer.Position, t), out var pos))
         {
-            pos = w.Linear(p + ".linear_pos", pe);
-            if (reuse) projectedPositions[(p, t)] = pos;
+            pos = w.Project(layer.Position, pe);
+            if (reuse) projectedPositions[(layer.Position, t)] = pos;
         }
         int d = h * 32, width = 68 * h, tk = t + l;
         var keys = w.Temporary(t * d);
         for (int i = 0; i < t; i++) Array.Copy(y.Data, i * width + d, keys.Data, i * d, d);
-        keys = Cache(p, keys, left * d);
+        keys = Cache(layer.Attention, keys, left * d);
         if (y.Length != t * width || keys.Length != tk * d || pos.Length != (t + tk - 1) * 4 * h)
             throw new InvalidDataException("Invalid attention shape.");
         var a = w.AttentionBuffer(checked(h * t * tk));
         if (Vector256.IsHardwareAccelerated && t >= 8 && tk >= 16)
-            Score(y.Data, keys.Data, pos, a, t, tk, h);
+            Score(y.Data, keys.Data, pos.Data, a, t, tk, h);
         else
         {
             for (int head = 0; head < h; head++)
@@ -121,7 +121,7 @@ internal sealed partial class Encoder
                     var row = a.AsSpan((head * t + i) * tk, tk);
                     for (int j = 0; j < tk; j++)
                         row[j] = Weights.Dot(y.Data, i * width + head * 32, keys.Data, j * d + head * 32, 32)
-                            + Weights.Dot(y.Data, i * width + 2 * d + head * 4, pos, ((t - 1 - i + j) * h + head) * 4, 4);
+                            + Weights.Dot(y.Data, i * width + 2 * d + head * 4, pos.Data, ((t - 1 - i + j) * h + head) * 4, 4);
                     Softmax(row);
                 }
         }
@@ -131,9 +131,9 @@ internal sealed partial class Encoder
         return a;
     }
 
-    void Mix(string p, Tensor x, float[] att, int t, int h, int l, bool nonlinear = false)
+    void Mix(ProjectionKeys keys, Tensor x, float[] att, int t, int h, int l, bool nonlinear = false)
     {
-        var v = w.Project(p + ".in_proj", x);
+        var v = w.Project(keys.Input, x);
         int d = v.Length / t / (nonlinear ? 3 : 1), size = d / h;
         bool blocked = Vector256.IsHardwareAccelerated && t >= 8 && (size == 12 || size % 16 == 0);
         var y = w.Temporary(d * t, !blocked);
@@ -154,7 +154,7 @@ internal sealed partial class Encoder
                 for (; j < d; j++) a[i * d + j] = Tanh(v[offset + j]) * v[offset + d + j];
             }
         }
-        a = Cache(p, a, left * d);
+        a = Cache(keys.Input, a, left * d);
         if (a.Length != (t + l) * d || att.Length < h * t * (t + l) || d != h * size)
             throw new InvalidDataException("Invalid value shape.");
         if (blocked)
@@ -182,7 +182,7 @@ internal sealed partial class Encoder
             }
         w.Return(a);
         if (nonlinear) w.Return(v);
-        Residual(p, x, y);
+        Residual(keys, x, y);
     }
 
     // Reuse a 16-column panel for all queries. The last panel and last 8 rows may

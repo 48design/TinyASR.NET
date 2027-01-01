@@ -10,24 +10,27 @@ public sealed partial class Recognizer
     {
         sealed record Piece(string Text, long First, long Last, long End, List<long>? Times)
         {
+            public int TokenStart { get; init; }
             public string Key { get; } = string.Concat(Text.ToLowerInvariant().EnumerateRunes().Where(Rune.IsLetterOrDigit));
         }
 
         List<Piece> open = [], confirmed = [], ends = [], frozen = [];
 
-        List<Piece> ReadTokens(List<(int Token, long Frame)> tokens, List<long>? map = null)
+        List<Piece> ReadTokens(List<(int Token, long Frame)> tokens, List<long>? map = null, int start = 0)
         {
             List<Piece> result = [];
+            int tokenStart = start;
             long first = 0, last = 0, end = 0;
             List<long>? times = null;
             var text = new StringBuilder();
             void Save()
             {
-                if (text.Length != 0) result.Add(new(text.ToString(), first, last, end, times));
+                if (text.Length != 0) result.Add(new(text.ToString(), first, last, end, times) { TokenStart = tokenStart });
                 text.Clear();
             }
-            foreach (var (id, frame) in tokens)
+            for (int i = start; i < tokens.Count; i++)
             {
+                var (id, frame) = tokens[i];
                 if (id == 12) continue;
                 string piece = model.weights.Pieces[id];
                 if (piece.StartsWith('▁')) Save();
@@ -35,6 +38,7 @@ public sealed partial class Recognizer
                 if (text.Length == 0)
                 {
                     first = last = at;
+                    tokenStart = i;
                     times = writing.Units == "word" ? null : [];
                 }
                 end = at;
@@ -52,9 +56,10 @@ public sealed partial class Recognizer
 
         // Retain a second of leading quiet and both edges of long pauses.
         // Track the original frame for every surviving 40 ms block.
-        (float[] Audio, List<long> Map, int Heard) Compress(long from)
+        int Compress(long from)
         {
-            List<long> map = [];
+            var map = frameMap;
+            map.Clear();
             int count = 0;
             for (int i = (int)(from - origin); i < voiced.Count;)
             {
@@ -72,11 +77,7 @@ public sealed partial class Recognizer
                         map.Add(origin + j);
                 i = end;
             }
-            var input = new float[(map.Count + 20) * FrameSize];
-            var source = CollectionsMarshal.AsSpan(audio);
-            for (int i = 0; i < map.Count; i++)
-                source.Slice((int)(map[i] - origin) * FrameSize, FrameSize).CopyTo(input.AsSpan(i * FrameSize));
-            return (input, map, count);
+            return count;
         }
 
         static bool Near(Piece word, List<Piece> candidates, int tolerance) =>
@@ -85,16 +86,18 @@ public sealed partial class Recognizer
         void Redecode(bool final)
         {
             if (pos - openStart < 5) return;
-            var (input, map, spoken) = Compress(Math.Max(origin, openStart - leftContext));
+            int spoken = Compress(Math.Max(origin, openStart - leftContext));
+            var map = frameMap;
             if (map.Count == 0) return;
+            var input = cache.Assemble(audio.Window, origin, map);
             int width = options.LowCpu && !final ? 1 : options.BeamWidth;
             double started = Now();
-            model.Run(input, width, out var decoder, graph: width == 1 ? null : graph);
+            model.Run(input, width, out var decoder, graph: width == 1 ? null : graph, cache: cache);
             double seconds = Elapsed(started, input.Length);
             if (!skipStream && input.Length >= 16000 && seconds * 16000 > .45 * input.Length)
             {
                 skipStream = true;
-                streamTokens.Clear();
+                ClearTail();
             }
             gap = seconds * FramesPerSecond * (skipStream ? 1.5 : options.LowCpu ? 3 : 2);
             var prior = open;
@@ -110,6 +113,7 @@ public sealed partial class Recognizer
             confirmed = open.Where(p => Near(p, prior, 13)).ToList();
             var previousEnds = ends;
             ends = open.Where(p => writing.IsEnd(p.Text)).ToList();
+            lastBeam = width;
             decodedAt = pos;
             dirty = false;
             observedTokens = streamTokens.Count;
@@ -138,7 +142,7 @@ public sealed partial class Recognizer
 
         void EndSentence()
         {
-            if (dirty || decodedAt < pos - 1) Redecode(true);
+            if (RequiresFinalPass) Redecode(true);
             open.AddRange(Tail().Where(p => p.First < pos - quiet + 12.5));
             spoke = unfinished = endTurn = false;
             turnStart = pos;

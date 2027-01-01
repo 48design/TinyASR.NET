@@ -16,10 +16,34 @@ public sealed partial class Recognizer
             return text.TrimEnd((",;:—–-،؛" + writing.Trim).ToCharArray()) + (finished ? writing.Stop : "...");
         }
 
+        readonly List<Piece> parsed = [];
+        int parsedTokens, lastWord;
+
+        void InvalidateTail()
+        {
+            parsed.Clear();
+            parsedTokens = lastWord = 0;
+        }
+
+        void ClearTail()
+        {
+            streamTokens.Clear();
+            observedTokens = 0;
+            InvalidateTail();
+        }
+
         List<Piece> Tail()
         {
             if (streamTokens.Count == 0) return [];
-            var tail = ReadTokens(streamTokens);
+            if (parsedTokens != streamTokens.Count)
+            {
+                // A new subword can extend the last word. Earlier words are immutable.
+                if (parsed.Count > 0) parsed.RemoveAt(parsed.Count - 1);
+                parsed.AddRange(ReadTokens(streamTokens, start: lastWord));
+                lastWord = parsed.Count > 0 ? parsed[^1].TokenStart : 0;
+                parsedTokens = streamTokens.Count;
+            }
+            var tail = new List<Piece>(parsed);
             long after = open.Count == 0 ? openStart : Math.Max(openStart, open[^1].End + 1);
             tail.RemoveAll(p => p.First < after);
             var prior = open.Count > 0 ? open : frozen;
@@ -86,9 +110,16 @@ public sealed partial class Recognizer
             var last = tail.Length == 0 ? current : tail;
             if (unfinished && last.Length > 0 && CanClose(last[^1].Text))
                 last[^1] = last[^1] with { Text = Close(last[^1].Text, false) };
-            string key = string.Join(' ', current.Select(x => x.Text)) + "\0" + string.Join(' ', tail.Select(x => x.Text));
-            if (displayed == key) return;
-            displayed = key;
+            static bool Same(string[]? shown, Word[] words)
+            {
+                if (shown == null || shown.Length != words.Length) return false;
+                for (int i = 0; i < words.Length; i++)
+                    if (shown[i] != words[i].Text) return false;
+                return true;
+            }
+            if (Same(shownOpen, current) && Same(shownTail, tail)) return;
+            shownOpen = Array.ConvertAll(current, word => word.Text);
+            shownTail = Array.ConvertAll(tail, word => word.Text);
             events.Add(new LiveEvent.Partial(current, tail));
         }
 

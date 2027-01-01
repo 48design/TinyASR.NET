@@ -1,12 +1,32 @@
 <Project Sdk="Microsoft.NET.Sdk">
- <PropertyGroup>
-  <TargetFramework>net11.0</TargetFramework>
-  <ImplicitUsings>enable</ImplicitUsings>
-  <Nullable>enable</Nullable>
- </PropertyGroup>
- <ItemGroup>
-  <InternalsVisibleTo Include="Tests" />
-  <ProjectReference Include="../audio/TinyAsr.Audio.csproj"/>
-  <ProjectReference Include="../src/TinyAsr.Int4.csproj"/>
- </ItemGroup>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>TinyASR.NET</PackageId>
+    <Version>0.1.0-preview.1</Version>
+    <Authors>48design</Authors>
+    <Description>On-device speech recognition for .NET 11. Includes managed Zipformer and Zapformer inference, live transcription, voice activity detection, language identification and paragraph formatting. Models are supplied separately.</Description>
+    <PackageTags>speech-recognition;asr;streaming;transcription;tinyasr;simd;int4</PackageTags>
+    <PackageProjectUrl>https://github.com/48design/TinyASR.NET</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/48design/TinyASR.NET.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <!-- Both referenced projects ship under lib/net11.0. There is intentionally no dependency group. -->
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);PackCpuAssemblies</TargetsForTfmSpecificBuildOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tests" />
+    <ProjectReference Include="../audio/TinyAsr.Audio.csproj" />
+    <ProjectReference Include="../src/TinyAsr.Int4.csproj" />
+    <None Include="../README.md;../LICENSE;../NOTICE.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+  <Target Name="PackCpuAssemblies">
+    <ItemGroup>
+      <BuildOutputInPackage Include="$(TargetDir)TinyAsr.Audio.dll;$(TargetDir)TinyAsr.Int4.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

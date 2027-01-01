@@ -13,17 +13,21 @@ internal sealed class FloatPanels
 
     internal static bool IsSupported => Avx512F.IsSupported || (Avx2.IsSupported && Fma.IsSupported);
 
-    internal FloatPanels(float[] matrix, int rows, int cols)
+    internal FloatPanels(float[] matrix, int rows, int cols, bool prepacked = false)
     {
         if (rows <= 0 || rows % 16 != 0 || cols <= 0 || (long)rows * cols != matrix.Length)
             throw new InvalidDataException("Invalid float panel dimensions.");
         n = rows;
         k = cols;
+        if (prepacked) { panel = matrix; return; }
         panel = new float[matrix.Length];
         for (int j = 0; j < n; j++)
             for (int p = 0; p < k; p++)
                 panel[(j & ~15) * k + p * 16 + j % 16] = matrix[j * k + p];
     }
+
+    internal void WritePacked(Stream stream) =>
+        stream.Write(System.Runtime.InteropServices.MemoryMarshal.AsBytes(panel.AsSpan()));
 
     internal void Run(Span<float> input, Span<float> output, float[]? bias, int language)
     {
@@ -74,6 +78,28 @@ internal sealed class FloatPanels
                 a2.StoreUnsafe(ref output[o + 2 * n]); a3.StoreUnsafe(ref output[o + 3 * n]);
                 a4.StoreUnsafe(ref output[o + 4 * n]); a5.StoreUnsafe(ref output[o + 5 * n]);
                 a6.StoreUnsafe(ref output[o + 6 * n]); a7.StoreUnsafe(ref output[o + 7 * n]);
+            }
+            // The common beam width reuses a weight vector across four hypotheses.
+            if (i <= m - 4)
+            {
+                var a0 = b; var a1 = b; var a2 = b; var a3 = b;
+                ref float r0 = ref input[i * k];
+                ref float r1 = ref Unsafe.Add(ref r0, k);
+                ref float r2 = ref Unsafe.Add(ref r1, k);
+                ref float r3 = ref Unsafe.Add(ref r2, k);
+                ref float w = ref panel[j * k];
+                for (nuint p = 0; p < (nuint)k; p++)
+                {
+                    var v = Vector512.LoadUnsafe(ref w, p * 16);
+                    a0 = Avx512F.FusedMultiplyAdd(v, Vector512.Create(Unsafe.Add(ref r0, p)), a0);
+                    a1 = Avx512F.FusedMultiplyAdd(v, Vector512.Create(Unsafe.Add(ref r1, p)), a1);
+                    a2 = Avx512F.FusedMultiplyAdd(v, Vector512.Create(Unsafe.Add(ref r2, p)), a2);
+                    a3 = Avx512F.FusedMultiplyAdd(v, Vector512.Create(Unsafe.Add(ref r3, p)), a3);
+                }
+                int o = i * n + j;
+                a0.StoreUnsafe(ref output[o]); a1.StoreUnsafe(ref output[o + n]);
+                a2.StoreUnsafe(ref output[o + 2 * n]); a3.StoreUnsafe(ref output[o + 3 * n]);
+                i += 4;
             }
             for (; i < m; i++)
             {
