@@ -1,0 +1,12 @@
+.NET 11.0.1 X64 | 8 shapes | single-thread | fr-de.tzf weights
+M,N,K,G            C# / Rust ISA         C# us    Rust us    Paired speedup [Q1, Q3]  (101 pairs)
+1,512,512,64       Avx2/Avx2               6.146      7.577     1.224x [1.150, 1.307]
+4,1152,512,64      Avx2/Avx2              36.016     42.764     1.182x [1.090, 1.259]
+4,512,1152,64      Avx2/Avx2              37.175     44.485     1.216x [1.136, 1.339]
+8,768,384,64       Avx2/Avx2              39.818     45.495     1.142x [0.990, 1.339]
+8,384,1024,64      Avx2/Avx2              52.532     61.503     1.224x [1.100, 1.301]
+16,576,256,64      Avx2/Avx2              32.412     45.515     1.200x [1.103, 1.354]
+32,272,192,64      Avx2/Avx2              26.403     31.610     1.211x [1.011, 1.366]
+64,384,384,64      Avx2/Avx2             173.116    196.638     1.118x [1.042, 1.274]
+58880 outputs bit-identical, 0 managed bytes in timed C# calls.
+Geometric mean of paired median speedups (Rust time / C# time): 1.1891x

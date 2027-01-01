@@ -1,0 +1,12 @@
+.NET 11.0.1 X64 | 8 shapes | single-thread | fr-de.tzf weights
+M,N,K,G            C# / Rust ISA         C# us    Rust us    Paired speedup [Q1, Q3]  (101 pairs)
+1,512,512,64       Avx512/Avx512Vnni       3.921      6.671     1.625x [1.226, 1.932]
+4,1152,512,64      Avx512/Avx512Vnni      22.541     31.352     1.414x [0.933, 2.186]
+4,512,1152,64      Avx512/Avx512Vnni      18.745     24.334     1.283x [1.028, 1.613]
+8,768,384,64       Avx512/Avx512Vnni      16.272     38.337     1.522x [0.768, 3.288]
+8,384,1024,64      Avx512/Avx512Vnni      20.920     29.168     1.371x [1.108, 1.597]
+16,576,256,64      Avx512/Avx512Vnni      15.935     20.500     1.272x [0.487, 2.563]
+32,272,192,64      Avx512/Avx512Vnni      24.571     28.121     1.230x [0.737, 2.206]
+64,384,384,64      Avx512/Avx512Vnni      61.934     76.135     1.232x [1.148, 1.315]
+58880 outputs bit-identical, 0 managed bytes in timed C# calls.
+Geometric mean of paired median speedups (Rust time / C# time): 1.3623x

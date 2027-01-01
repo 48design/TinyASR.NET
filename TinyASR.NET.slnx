@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="audio/TinyAsr.Audio.csproj" />
+  <Project Path="src/TinyAsr.Int4.csproj" />
+  <Project Path="tests/Tests.csproj" />
+  <Project Path="bench/Bench.csproj" />
+</Solution>

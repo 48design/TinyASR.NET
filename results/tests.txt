@@ -1,0 +1,6 @@
+2240 log-mel values verified against TinyASR, max error 0
+Auto: 184 exact products, zero managed bytes in 1,000 warm calls
+Scalar: 184 exact products, zero managed bytes in 1,000 warm calls
+Avx2: 184 exact products, zero managed bytes in 1,000 warm calls
+AvxVnni: 184 exact products, zero managed bytes in 1,000 warm calls
+Avx512: 184 exact products, zero managed bytes in 1,000 warm calls

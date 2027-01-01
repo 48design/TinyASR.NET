@@ -1,0 +1,21 @@
+upstream/kernels.rs: OK
+upstream/par.rs: OK
+upstream/pool.rs: OK
+upstream/LICENSE: OK
+
+running 12 tests
+test kernels::tests::x86_act_codes ... ok
+test kernels::tests::quantf_matches_f32 ... ok
+test kernels::tests::neon_activations_and_softmax_match_scalar ... ok
+test par::imp::tests::cpu_lists ... ok
+test par::imp::tests::pool_runs_every_task_once ... ok
+test par::imp::tests::task_panic_reaches_the_caller ... ok
+test par::imp::tests::host_parallel_for ... ok
+test kernels::tests::x86_levels_same_bits ... ok
+test kernels::tests::x86_int_same_bits ... ok
+test kernels::tests::quant_kernels ... ok
+test kernels::tests::exp_same_bits ... ok
+test kernels::tests::threads_same_bits ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+

@@ -1,0 +1,23 @@
+.NET 11.0.1 X64 | 21 shapes | single-thread | synthetic weights
+1,512,512,64       Scalar/Avx512Vnni    OK
+4,1152,512,64      Scalar/Avx512Vnni    OK
+4,512,1152,64      Scalar/Avx512Vnni    OK
+8,768,384,64       Scalar/Avx512Vnni    OK
+8,384,1024,64      Scalar/Avx512Vnni    OK
+16,576,256,64      Scalar/Avx512Vnni    OK
+32,272,192,64      Scalar/Avx512Vnni    OK
+64,384,384,64      Scalar/Avx512Vnni    OK
+1,1024,1024,128    Scalar/Avx512Vnni    OK
+5,259,256,32       Scalar/Avx512Vnni    OK
+17,513,512,64      Scalar/Avx512Vnni    OK
+32,512,1024,128    Scalar/Avx512Vnni    OK
+1,1,16,16          Scalar/Avx512Vnni    OK
+5,19,128,64        Scalar/Avx512Vnni    OK
+33,40,512,64       Scalar/Avx512Vnni    OK
+2,7,32,16          Scalar/Avx512Vnni    OK
+17,70,1152,1152    Scalar/Avx512Vnni    OK
+2,16,48,48         Scalar/Avx512Vnni    OK
+3,9,160,80         Scalar/Avx512Vnni    OK
+7,21,192,96        Scalar/Avx512Vnni    OK
+2,11,64,32         Scalar/Avx512Vnni    OK
+89152 outputs bit-identical, 0 managed bytes in timed C# calls.

@@ -1,0 +1,9 @@
+  TinyAsr.Int4 -> src/bin/Release/net11.0/TinyAsr.Int4.dll
+  Bench -> bench/bin/Release/net11.0/Bench.dll
+  Tests -> tests/bin/Release/net11.0/Tests.dll
+
+Build succeeded.
+    0 Warning(s)
+    0 Error(s)
+
+Time Elapsed 00:00:14.69

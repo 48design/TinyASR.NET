@@ -1,0 +1,5 @@
+Auto: 184 exact products, zero managed bytes in 1,000 warm calls
+Scalar: 184 exact products, zero managed bytes in 1,000 warm calls
+Avx2: unsupported, skipped
+AvxVnni: unsupported, skipped
+Avx512: unsupported, skipped
