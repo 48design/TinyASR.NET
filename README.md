@@ -2,7 +2,59 @@
 
 An independent C# port of [TinyASR by dkaraush](https://github.com/dkaraush/tinyasr), developed by [48design](https://github.com/48design) for local speech recognition on .NET 11.
 
-**Early development.** Today you can run the INT4 linear layers and extract 80-bin log-mel features from 16 kHz audio. For full speech transcription, use [the upstream recognizer](https://github.com/dkaraush/tinyasr). The encoder, decoder and streaming recognition pipeline are still in development.
+**Preview for the French/German TZF5 model.** Transcribe short recordings, receive text while speaking or run a second pass after a pause. The recognizer, Zipformer encoder, LSTM/TDT decoder and optional Silero VAD run in C# without a Rust library, ONNX Runtime or cloud service.
+
+[German speech comparison](SPEECH.md) · [Supported features and remaining differences](#compatibility) · [Kernel results](RESULTS.md)
+
+## Recognize German speech
+
+Use [the tested fr-de.tzf.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/fr-de.tzf.gz). Keep the file compressed or decompress it to fr-de.tzf. Reference `recognition/TinyAsr.csproj` and provide 16 kHz mono floating-point PCM in the range −1 to 1. Load trusted model files only. Reuse a recognizer sequentially and use separate instances for concurrent processing.
+
+```csharp
+using TinyAsr;
+
+static string Recognize(string modelPath, IEnumerable<float[]> microphoneBlocks)
+{
+    using var model = new Recognizer(modelPath, "de");
+    var session = model.StartStream();
+    string previous = "";
+    foreach (var samples in microphoneBlocks)
+    {
+        session.Push(samples);
+        string current = session.Text;
+        if (current != previous) Console.WriteLine(current);
+        previous = current;
+    }
+    return session.Finish();
+}
+```
+
+The live encoder consumes 77 feature frames initially and advances by 64 frames (640 ms). It preserves the convolution, attention and decoder states across calls. Input blocks may be any length. `Text` contains the cumulative greedy output. Call `Finish()` once the microphone stops to flush delayed frames.
+
+For a short utterance up to 30 seconds, call `model.Transcribe(pcm)` for greedy decoding or `model.Transcribe(pcm, beamWidth: 4)` for TDT beam search. Full-context attention grows quadratically with duration.
+
+### Speech detection and second pass
+
+Download and decompress [silero_vad.onnx.gz](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/silero_vad.onnx.gz). Use the same model instance as above.
+
+```csharp
+var conversation = new Conversation(model, "silero_vad.onnx");
+foreach (float[] block in microphoneBlocks)
+{
+    foreach (var segment in conversation.Push(block))
+        Console.WriteLine(segment);
+    Console.WriteLine(conversation.Partial);
+}
+foreach (var segment in conversation.Finish()) Console.WriteLine(segment);
+```
+
+The detector evaluates 512 samples at a time. This implementation keeps up to 320 ms of pre-roll, starts at probability 0.5 and commits after 512 ms below 0.35 or approximately 20 seconds. A full-context pass replaces partial text on commit. Segment times include padding and are approximate.
+
+### Compatibility
+
+The supported target is the linked **fr-de TZF5** checkpoint. German was tested with human speech. French is selectable but unvalidated. Newer models with the same language pair can use different architectures.
+
+Outstanding upstream features include other TZF versions and Zapformer, other language bundles, automatic language identification, contextual phrase biasing, word-level timing, learned endpoint and paragraph models, full writing rules, multithreaded scheduling and ARM-specific kernels. The streaming session policy is specific to this port. See [upstream TinyASR](https://github.com/dkaraush/tinyasr) for the full feature set.
 
 ## Can C# keep up with the Rust kernels?
 
@@ -12,7 +64,7 @@ We compared identical inputs using eight sets of weights from TinyASR’s French
 
 ## INT4 inference
 
-C# implementation of TinyASR's single-threaded INT4 linear layer with INT8 activations. It computes grouped, dynamically quantized A × Wᵀ with optional bias. It uses only .NET APIs. Rust is used solely to build the separate benchmark reference.
+C# implementation of TinyASR's single-threaded INT4 linear layer with INT8 activations. It computes grouped, dynamically quantized A × Wᵀ with optional bias. It uses only .NET APIs. Rust is only needed to build the reference tools.
 
 The source is in [src](src). Open [TinyASR.NET.slnx](TinyASR.NET.slnx) or use the commands below. See [measurements](RESULTS.md), [benchmark instructions](bench/README.md) and [attribution](NOTICE.md).
 
@@ -58,7 +110,7 @@ All buffers use row-major order. Pass signed weight codes in [-8, 7] as one sbyt
 - Packing adds the unsigned zero point once and maps four consecutive K values to each output lane. The two-panel AVX-512 path reuses each activation broadcast across 32 outputs.
 - The AVX2 path corrects two int16 sub-sums independently for groups up to 64. Each corrected lane is bounded by 32 × 8 × 127 = 32,512. Larger groups widen partial sums every 32 inputs. Vector128 operations reduce maxima and pack quantized values.
 - The layer retains the original group rescaling and floating-point addition order. The caller supplies output spans. There are no per-call buffer rentals or native allocations in Multiply.
-- This is a standalone kernel package. A complete ASR engine would still require feature extraction, encoder orchestration, decoding, streaming, language handling and model loading. The fixture reader is restricted to the pinned French/German model. Dedicated ARM and WebAssembly SIMD kernels and the separate high-precision activation path are outside this x64 benchmark.
+- Rust and the restricted benchmark fixture reader are used only by the comparison tools. The application uses its own TZF5 loader.
 
 ## Credits
 

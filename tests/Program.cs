@@ -4,6 +4,7 @@ using TinyAsr.Int4;
 
 CheckValidation();
 CheckAudio();
+if(args.Length>0) SpeechTests.Run(args);
 foreach (var kernel in Enum.GetValues<Kernel>())
 {
     try

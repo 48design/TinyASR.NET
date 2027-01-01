@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../recognition/TinyAsr.csproj" />
     <None Update="mel.bin" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../audio/TinyAsr.Audio.csproj" />
     <ProjectReference Include="../src/TinyAsr.Int4.csproj" />
