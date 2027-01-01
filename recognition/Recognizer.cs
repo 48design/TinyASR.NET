@@ -35,6 +35,7 @@ public sealed class Recognizer : IDisposable
         int n = LogMel.FrameCount(pcm.Length);
         if (n < 16) return "";
         if (n > 3000) throw new ArgumentException("Use streaming for clips over 30 seconds.");
+        weights.BeginPass(n);
         var features = new float[n * 80];
         for (int i = 0; i < n; i++) mel.Frame(pcm, i, features.AsSpan(i * 80));
         decoder = new Decoder(weights, lang);
@@ -62,6 +63,7 @@ public sealed class Recognizer : IDisposable
         {
             ObjectDisposedException.ThrowIf(model.disposed, model);
             owner = model;
+            model.weights.BeginPass();
             encoder = new(model.weights, model.lang, true);
             decoder = new(model.weights, model.lang);
         }
@@ -81,11 +83,13 @@ public sealed class Recognizer : IDisposable
         }
         void Process(bool final)
         {
+            owner.weights.BeginPass();
             while (LogMel.FrameCount(audio.Count, final) >= start + 77)
             {
                 var feat = features;
-                for (int i = 0; i < 77; i++) owner.mel.Frame(CollectionsMarshal.AsSpan(audio), start + i, feat.AsSpan(i * 80));
+                for (int i = start == 0 ? 0 : 13; i < 77; i++) owner.mel.Frame(CollectionsMarshal.AsSpan(audio), start + i, feat.AsSpan(i * 80));
                 decoder.Decode(encoder.Encode(feat));
+                feat.AsSpan(64 * 80).CopyTo(feat);
                 audio.RemoveRange(0, (start + 63) * 160);
                 start = 1;
             }
@@ -118,15 +122,16 @@ internal sealed partial class Decoder
     void Advance(int id)
     {
         var emb = w["decoder.embedding.weight"];
-        var u = w.Linear("decoder.lstm.weight_ih_l0", emb[(id * 512)..((id + 1) * 512)]);
-        var v = w.Linear("decoder.lstm.weight_hh_l0", h);
+        var v = w.InputGates(id);
+        var u = w.Linear("decoder.lstm.weight_hh_l0", h);
         var b = w["decoder.lstm.bias_ih_l0"]; var c = w["decoder.lstm.bias_hh_l0"];
-        for (int j = 0; j < u.Length; j++) u[j] += v[j] + (b[j] + c[j]);
+        for (int j = 0; j < u.Length; j++) u[j] = v[j] + (u[j] + (b[j] + c[j]));
         for (int j = 0; j < 512; j++)
         {
             cell[j] = Sig(u[j + 512]) * cell[j] + Sig(u[j]) * Tanh(u[j + 1024]);
             h[j] = Sig(u[j + 1536]) * Tanh(cell[j]);
         }
+        w.Return(u);
         var y = w.Linear("decoder.lstm_proj", h);
         var conv = w["decoder.conv.weight"];
         float gate = w["decoder.lstm_gate_m.g"][0];
@@ -142,23 +147,27 @@ internal sealed partial class Decoder
             y[o] = Max(0, s) + gate * y[o];
         }
         prev = id;
+        w.Return(pred);
         pred = w.Linear("joiner.decoder_proj", y);
+        w.Return(y);
     }
     public void Decode(float[] enc)
     {
         var ep = w.Linear("joiner.encoder_proj", enc);
-        var joint = new float[512];
+        var joint = w.Rent(512);
         int i = skip, t = ep.Length / 512;
         while (i < t)
         {
             for (int j = 0; j < 512; j++) joint[j] = Tanh(ep[i * 512 + j] + pred[j]);
-            var scores = w.Linear("joiner.output_linear", joint);
+            var scores = w.Linear("joiner.output_linear", joint, lang);
             var dur = w.Linear("joiner.duration_linear", joint);
             int best = 0;
             for (int j = 1; j < scores.Length; j++)
                 if ((j < 32 || (j - 32) / 1024 == lang) && scores[j] > scores[best]) best = j;
             int d = best == 0 ? 1 : 0;
             for (int j = d + 1; j < dur.Length; j++) if (dur[j] > dur[d]) d = j;
+            w.Return(scores);
+            w.Return(dur);
             if (best != 0)
             {
                 if (best != 12)
@@ -172,6 +181,9 @@ internal sealed partial class Decoder
             if (run >= 5) { d = 1; run = 0; }
             i += d;
         }
+        w.Return(joint);
+        w.Return(ep);
+        w.Return(enc);
         frame += t;
         skip = i - t;
     }

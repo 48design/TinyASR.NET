@@ -2,7 +2,13 @@
 use tinyasr::model::Model;
 fn main() {
     let m = Model::from_file(std::path::Path::new(&std::env::args().nth(1).unwrap())).unwrap();
-    for name in std::env::args().skip(2) {
+    let names: Box<dyn Iterator<Item = String>> =
+        if std::env::args().nth(2).as_deref() == Some("--stdin") {
+            Box::new(std::io::stdin().lines().map(Result::unwrap))
+        } else {
+            Box::new(std::env::args().skip(2))
+        };
+    for name in names {
         let bytes = std::fs::read(&name).unwrap();
         let x: Vec<f32> = bytes
             .chunks_exact(4)
@@ -26,13 +32,9 @@ fn main() {
                 .map(|t| m.pieces[t.id as usize].as_str())
                 .collect::<String>()
                 .replace('▁', " ");
-            println!(
-                "{}\t{}\t{}\t{}",
-                name,
-                live,
-                start.elapsed().as_millis(),
-                text.trim()
-            );
+            let wall = start.elapsed().as_millis();
+            println!("{}\t{}\t{}\t{}", name, live, wall, text.trim());
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
         }
     }
 }

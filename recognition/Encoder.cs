@@ -5,14 +5,36 @@ using static System.MathF;
 
 namespace TinyAsr;
 
-internal sealed class Encoder(Weights w, int language, bool live)
+internal sealed partial class Encoder(Weights w, int language, bool live)
 {
     readonly Dictionary<string, float[]> history = [];
     int left;
-    static float Sigmoid(float x) => 1 / (1 + Exp(-x));
     static float[] Swoosh(float[] x, bool right = false)
     {
         int i = 0;
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+        {
+            var one = Vector512.Create(1f);
+            var bias = Vector512.Create(right ? .3132617f : .035f);
+            var shift = Vector512.Create(right ? 1f : 4f);
+            for (; i <= x.Length - 16; i += 16)
+            {
+                var value = Vector512.LoadUnsafe(ref x[i]);
+                var u = value - shift;
+                var t = Vector512.Max(Vector512.Create(-126f), Vector512.Abs(u) * -1.44269504f);
+                var e = Vector512.Floor(t);
+                var f = t - e;
+                var poly = one + f * (Vector512.Create(.6931472f) + f * (Vector512.Create(.2402265f) + f * (Vector512.Create(.05550411f) + f * (Vector512.Create(.009618129f) + f * .001333355f))));
+                var a = one + ((Vector512.ConvertToInt32(e) + Vector512.Create(127)) << 23).AsSingle() * poly;
+                var n = (a.AsInt32() - Vector512.Create(0x3f3504f3)) >> 23;
+                var m = (a.AsInt32() - (n << 23)).AsSingle();
+                var s = (m - one) / (m + one);
+                var z = s * s;
+                var q = Vector512.Create(2f) + z * (Vector512.Create(.6666667f) + z * (Vector512.Create(.4f) + z * (Vector512.Create(.2857143f) + z * (Vector512.Create(.2222222f) + z * .1818182f))));
+                var log = Vector512.ConvertToSingle(n) * .69314718f + s * q;
+                (Vector512.Max(u, Vector512<float>.Zero) + log - value * .08f - bias).StoreUnsafe(ref x[i]);
+            }
+        }
         if (Vector256.IsHardwareAccelerated)
         {
             var one = Vector256.Create(1f);
@@ -45,7 +67,10 @@ internal sealed class Encoder(Weights w, int language, bool live)
     }
     static void Add(float[] x, float[] y)
     {
-        for (int i = 0; i < x.Length; i++) x[i] += y[i];
+        int i = 0;
+        for (; i <= x.Length - Vector<float>.Count; i += Vector<float>.Count)
+            (new Vector<float>(x, i) + new Vector<float>(y, i)).CopyTo(x, i);
+        for (; i < x.Length; i++) x[i] += y[i];
     }
     void Norm(string p, float[] x)
     {
@@ -61,153 +86,57 @@ internal sealed class Encoder(Weights w, int language, bool live)
     }
     static void Blend(float[] orig, float[] x, float[] scale)
     {
-        for (int i = 0; i < x.Length; i++) x[i] = orig[i] + (x[i] - orig[i]) * scale[i % scale.Length];
-    }
-
-    float[] Conv3(float[] x, int freq, int channels, int step, int stride, int pad, int layer)
-    {
-        int rows = (x.Length / (freq * channels) - 3) / step + 1, cols = (freq + 2 * pad - 3) / stride + 1;
-        var col = new float[rows * cols * channels * 9];
-        int dst = 0;
-        for (int i = 0; i < rows; i++)
-            for (int j = 0; j < cols; j++)
-                for (int c = 0; c < channels; c++)
-                    for (int a = 0; a < 3; a++)
-                        for (int b = 0; b < 3; b++)
-                        {
-                            int f = j * stride + b - pad;
-                            col[dst++] = (uint)f < freq ? x[((i * step + a) * freq + f) * channels + c] : 0;
-                        }
-        return Swoosh(w.Linear("encoder_embed.conv." + layer, col), true);
-    }
-
-    float[] Embed(float[] feats)
-    {
-        var x = Conv3(Conv3(Conv3(feats, 80, 1, 1, 1, 1, 0), 80, 8, 2, 2, 0, 4), 39, 32, 1, 2, 0, 7);
-        const int row = 128 * 19;
-        int t = x.Length / row - (live ? 3 : 0);
-        var padded = new float[(t + 6) * row];
-        x.CopyTo(padded, 3 * row);
-        if (live)
-        {
-            if (history.TryGetValue("embed", out var prior)) prior.CopyTo(padded, 0);
-            history["embed"] = padded[(t * row)..((t + 3) * row)];
-        }
-        const string p = "encoder_embed.convnext.";
-        var dw = w[p + "depthwise_conv.weight"];
-        var bias = w[p + "depthwise_conv.bias"];
-        float[] y = new float[t * row];
-        for (int i = 0; i < t; i++)
-            for (int j = 0; j < 19; j++)
-                for (int c = 0; c < 128; c += Vector<float>.Count)
-                {
-                    var s = new Vector<float>(bias, c);
-                    for (int a = 0; a < 7; a++)
-                        for (int b = Math.Max(0, 3 - j); b < Math.Min(7, 22 - j); b++)
-                            s += new Vector<float>(dw, (a * 7 + b) * 128 + c) * new Vector<float>(padded, (i + a) * row + (j + b - 3) * 128 + c);
-                    s.CopyTo(y, i * row + j * 128 + c);
-                }
-        var z = w.Linear(p + "pointwise_conv2", Swoosh(w.Linear(p + "pointwise_conv1", y)));
-        Add(z, x);
-        var result = w.Linear("encoder_embed.out", z);
-        Norm("encoder_embed.out_norm", result);
-        var lang = w["lang_embed.weight"];
-        for (int i = 0; i < result.Length; i++) result[i] += lang[language * 192 + i % 192];
-        return result;
+        for (int i = 0; i < x.Length; i += scale.Length)
+            for (int j = 0; j < scale.Length; j += Vector<float>.Count)
+            {
+                var a = new Vector<float>(orig, i + j);
+                (a + (new Vector<float>(x, i + j) - a) * new Vector<float>(scale, j)).CopyTo(x, i + j);
+            }
     }
 
     float[] Cache(string p, float[] x, int length)
     {
         if (!live) return x;
-        if (history.TryGetValue(p, out var old)) x = [.. old, .. x];
-        history[p] = x[Math.Max(0, x.Length - length)..];
+        if (history.TryGetValue(p, out var old))
+        {
+            var combined = w.Rent(old.Length + x.Length);
+            old.CopyTo(combined, 0);
+            x.CopyTo(combined, old.Length);
+            w.Return(x);
+            x = combined;
+        }
+        int keep = Math.Min(x.Length, length);
+        if (old == null || old.Length != keep)
+        {
+            if (old != null) w.Return(old);
+            history[p] = old = w.Rent(keep);
+        }
+        x.AsSpan(x.Length - keep).CopyTo(old);
         return x;
     }
-    static void Softmax(Span<float> a)
-    {
-        float max = float.NegativeInfinity, sum = 0;
-        foreach (float v in a) max = Max(max, v);
-        foreach (ref float v in a) sum += v = Exp(v - max);
-        foreach (ref float v in a) v /= sum;
-    }
-    static float[] Positions(int t, int l)
-    {
-        float[] pe = new float[(l + 2 * t - 1) * 48];
-        for (int i = 0; i < pe.Length / 48; i++)
-        {
-            float v = i - l - t + 1, c = Sqrt(48);
-            float a = Atan(c * Sign(v) * (Log(Abs(v) + c) - Log(c)) / (48 / Tau));
-            for (int j = 0; j < 24; j++)
-                (pe[i * 48 + 2 * j + 1], pe[i * 48 + 2 * j]) = SinCos(a * (j + 1));
-            pe[i * 48 + 47] = 1;
-        }
-        return pe;
-    }
-
-    float[] Attention(string p, float[] x, int t, int h, float[] pe, int l)
-    {
-        var y = w.Linear(p + ".in_proj", x);
-        var pos = w.Linear(p + ".linear_pos", pe);
-        int d = h * 32, width = 68 * h, tk = t + l;
-        var keys = new float[t * d];
-        for (int i = 0; i < t; i++) Array.Copy(y, i * width + d, keys, i * d, d);
-        keys = Cache(p, keys, left * d);
-        var a = new float[h * t * tk];
-        for (int head = 0; head < h; head++)
-            for (int i = 0; i < t; i++)
-            {
-                var row = a.AsSpan((head * t + i) * tk, tk);
-                for (int j = 0; j < tk; j++)
-                    row[j] = Weights.Dot(y, i * width + head * 32, keys, j * d + head * 32, 32)
-                        + Weights.Dot(y, i * width + 2 * d + head * 4, pos, ((t - 1 - i + j) * h + head) * 4, 4);
-                Softmax(row);
-            }
-        return a;
-    }
-
-    void Mix(string p, float[] x, float[] att, int t, int h, int l, bool nonlinear = false)
-    {
-        var v = w.Linear(p + ".in_proj", x);
-        int d = v.Length / t / (nonlinear ? 3 : 1), size = d / h;
-        var y = new float[d * t];
-        float[] a = v;
-        if (nonlinear)
-        {
-            a = new float[d * t];
-            for (int i = 0; i < t; i++)
-                for (int j = 0; j < d; j++) a[i * d + j] = Tanh(v[3 * i * d + j]) * v[3 * i * d + d + j];
-        }
-        a = Cache(p, a, left * d);
-        for (int head = 0; head < h; head++)
-            for (int i = 0; i < t; i++)
-                for (int j = 0; j < t + l; j++)
-                {
-                    float f = att[(head * t + i) * (t + l) + j];
-                    int b = i * d + head * size, c = j * d + head * size, k = 0;
-                    for (; k <= size - Vector<float>.Count; k += Vector<float>.Count)
-                        (new Vector<float>(y, b + k) + new Vector<float>(a, c + k) * f).CopyTo(y, b + k);
-                    for (; k < size; k++) y[b + k] += a[c + k] * f;
-                }
-        if (nonlinear)
-            for (int i = 0; i < t; i++)
-                for (int j = 0; j < d; j++) y[i * d + j] *= v[(3 * i + 2) * d + j];
-        Add(x, w.Linear(p + ".out_proj", y));
-    }
-
     void Conv(string p, float[] x, int t, int d)
     {
         var z = w.Linear(p + ".in_proj", x);
-        var g = new float[x.Length];
+        var g = w.Rent(x.Length);
         for (int i = 0; i < t; i++)
-            for (int c = 0; c < d; c++) g[i * d + c] = z[i * 2 * d + c] * Sigmoid(z[i * 2 * d + d + c]);
+            for (int c = 0; c < d; c += 8)
+            {
+                int index = i * 2 * d + c;
+                var gate = Vector256<float>.One / (Vector256<float>.One + AttentionExp(-Vector256.LoadUnsafe(ref z[index + d])));
+                (Vector256.LoadUnsafe(ref z[index]) * gate).StoreUnsafe(ref g[i * d + c]);
+            }
+        w.Return(z);
         string q = p + ".depthwise_conv.";
         var ca = w[q + "causal_conv.weight"]; var cb = w[q + "causal_conv.bias"];
         var ch = w[q + "chunkwise_conv.weight"]; var b = w[q + "chunkwise_conv.bias"];
         var scale = w[q + "chunkwise_conv_scale"];
         int k = ch.Length / d, r = k / 2;
         var pad = Cache(p, g, r * d);
-        int prior = (pad.Length - g.Length) / d;
-        var y = new float[g.Length];
+        int prior = pad.Length / d - t;
+        var y = w.Rent(x.Length);
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported && d % 64 == 0)
+            Filters(y, pad, ca, cb, ch, b, scale, d, k, prior);
+        else
         for (int i = 0; i < t; i++)
             for (int c = 0; c < d; c += Vector<float>.Count)
             {
@@ -215,12 +144,74 @@ internal sealed class Encoder(Weights w, int language, bool live)
                 var v = new Vector<float>(b, c);
                 var f = Vector<float>.One;
                 for (int j = Math.Max(0, r - i - prior); j <= r; j++) s += new Vector<float>(ca, j * d + c) * new Vector<float>(pad, (i + j - r + prior) * d + c);
-                for (int j = Math.Max(0, r - i); j < Math.Min(k, t + r - i); j++) v += new Vector<float>(ch, j * d + c) * new Vector<float>(g, (i + j - r) * d + c);
+                for (int j = Math.Max(0, r - i); j < Math.Min(k, t + r - i); j++) v += new Vector<float>(ch, j * d + c) * new Vector<float>(pad, (i + j - r + prior) * d + c);
                 if (i < k) f += new Vector<float>(scale, i * d + c);
                 if (i >= t - k) f += new Vector<float>(scale, (2 * k + i - t) * d + c);
                 (s + v * f).CopyTo(y, i * d + c);
             }
-        Add(x, w.Linear(p + ".out_proj", Swoosh(y, true)));
+        w.Return(pad);
+        Residual(p, x, Swoosh(y, true));
+    }
+
+    static void Filters(float[] y, float[] pad, float[] ca, float[] cb, float[] ch,
+        float[] bias, float[] scale, int d, int k, int prior)
+    {
+        int r = k / 2, t = y.Length / d;
+        for (int i = 0; i < t; i++)
+        {
+            int causal = Math.Max(0, r - i - prior), begin = Math.Max(0, r - i), end = Math.Min(k, t + r - i);
+            for (int c = 0; c < d; c += 64)
+            {
+                var a0 = Vector512.LoadUnsafe(ref cb[c]);
+                var a1 = Vector512.LoadUnsafe(ref cb[c + 16]);
+                var a2 = Vector512.LoadUnsafe(ref cb[c + 32]);
+                var a3 = Vector512.LoadUnsafe(ref cb[c + 48]);
+                var b0 = Vector512.LoadUnsafe(ref bias[c]);
+                var b1 = Vector512.LoadUnsafe(ref bias[c + 16]);
+                var b2 = Vector512.LoadUnsafe(ref bias[c + 32]);
+                var b3 = Vector512.LoadUnsafe(ref bias[c + 48]);
+                int offset = (i - r + prior) * d + c;
+                for (int j = causal; j <= r; j++)
+                {
+                    ref float input = ref pad[offset + j * d];
+                    ref float filter = ref ca[c + j * d];
+                    a0 += Vector512.LoadUnsafe(ref input) * Vector512.LoadUnsafe(ref filter);
+                    a1 += Vector512.LoadUnsafe(ref input, 16) * Vector512.LoadUnsafe(ref filter, 16);
+                    a2 += Vector512.LoadUnsafe(ref input, 32) * Vector512.LoadUnsafe(ref filter, 32);
+                    a3 += Vector512.LoadUnsafe(ref input, 48) * Vector512.LoadUnsafe(ref filter, 48);
+                }
+                for (int j = begin; j < end; j++)
+                {
+                    ref float input = ref pad[offset + j * d];
+                    ref float filter = ref ch[c + j * d];
+                    b0 += Vector512.LoadUnsafe(ref input) * Vector512.LoadUnsafe(ref filter);
+                    b1 += Vector512.LoadUnsafe(ref input, 16) * Vector512.LoadUnsafe(ref filter, 16);
+                    b2 += Vector512.LoadUnsafe(ref input, 32) * Vector512.LoadUnsafe(ref filter, 32);
+                    b3 += Vector512.LoadUnsafe(ref input, 48) * Vector512.LoadUnsafe(ref filter, 48);
+                }
+                int dest = i * d + c;
+                (a0 + b0 * Factor(scale, d, k, i, t, c)).StoreUnsafe(ref y[dest]);
+                (a1 + b1 * Factor(scale, d, k, i, t, c + 16)).StoreUnsafe(ref y[dest + 16]);
+                (a2 + b2 * Factor(scale, d, k, i, t, c + 32)).StoreUnsafe(ref y[dest + 32]);
+                (a3 + b3 * Factor(scale, d, k, i, t, c + 48)).StoreUnsafe(ref y[dest + 48]);
+            }
+        }
+    }
+
+    static Vector512<float> Factor(float[] scale, int d, int k, int i, int t, int c)
+    {
+        var f = Vector512<float>.One;
+        if (i < k) f += Vector512.LoadUnsafe(ref scale[i * d + c]);
+        if (i >= t - k) f += Vector512.LoadUnsafe(ref scale[(2 * k + i - t) * d + c]);
+        return f;
+    }
+
+    void Residual(string p, float[] x, float[] y)
+    {
+        var projected = w.Linear(p + ".out_proj", y);
+        Add(x, projected);
+        w.Return(projected);
+        w.Return(y);
     }
 
     float[] Down(float[] x, int d, string key)
@@ -228,10 +219,14 @@ internal sealed class Encoder(Weights w, int language, bool live)
         var s = w[key].ToArray();
         Softmax(s);
         int t = x.Length / d;
-        var y = new float[(t + s.Length - 1) / s.Length * d];
+        var y = w.Rent((t + s.Length - 1) / s.Length * d, clear: true);
         for (int i = 0; i < y.Length / d; i++)
             for (int j = 0; j < s.Length; j++)
-                for (int c = 0; c < d; c++) y[i * d + c] += s[j] * x[Math.Min(t - 1, i * s.Length + j) * d + c];
+                for (int c = 0; c < d; c += Vector<float>.Count)
+                {
+                    int offset = Math.Min(t - 1, i * s.Length + j) * d;
+                    (new Vector<float>(y, i * d + c) + s[j] * new Vector<float>(x, offset + c)).CopyTo(y, i * d + c);
+                }
         return y;
     }
     int processed;
@@ -239,13 +234,14 @@ internal sealed class Encoder(Weights w, int language, bool live)
     {
         var x = Embed(features);
         int t = x.Length / 192, dim = 192;
-        var full = new float[t * 512];
+        var full = w.Rent(t * 512);
         for (int s = 0; s < 6; s++)
         {
             int d = w.Config["encoder_dim." + s], ds = w.Config["downsampling_factor." + s], heads = w.Config["num_heads." + s];
             string p = "encoder.encoders." + s + ".";
-            var orig = new float[t * d];
+            var orig = w.Rent(t * d, clear: d > dim);
             for (int i = 0; i < t; i++) Array.Copy(x, i * dim, orig, i * d, Math.Min(dim, d));
+            w.Return(x);
             dim = d;
             x = ds == 1 ? orig : Down(orig, d, p + "downsample.bias");
             int m = x.Length / d;
@@ -255,12 +251,13 @@ internal sealed class Encoder(Weights w, int language, bool live)
             for (int j = 0; j < w.Config["num_encoder_layers." + s]; j++)
             {
                 string layer = p + (ds == 1 ? "" : "encoder.") + "layers." + j + ".";
-                var start = x.ToArray();
+                var start = w.Rent(x.Length);
+                x.CopyTo(start, 0);
                 var att = Attention(layer + "self_attn_weights", x, m, heads, pe, l);
                 void Feed(int index)
                 {
                     string f = layer + "feed_forward" + index;
-                    Add(x, w.Linear(f + ".out_proj", Swoosh(w.Linear(f + ".in_proj", x))));
+                    Residual(f, x, Swoosh(w.Linear(f + ".in_proj", x)));
                 }
                 Feed(1);
                 Mix(layer + "nonlin_attention", x, att, m, 1, l, true);
@@ -273,17 +270,23 @@ internal sealed class Encoder(Weights w, int language, bool live)
                 Feed(3);
                 Norm(layer + "norm", x);
                 Blend(start, x, w[layer + "bypass.bypass_scale"]);
+                w.Return(start);
             }
             if (ds != 1)
             {
-                var up = new float[t * d];
+                var up = w.Rent(t * d);
                 for (int i = 0; i < t; i++) Array.Copy(x, i / ds * d, up, i * d, d);
                 Blend(orig, up, w[p + "out_combiner.bypass_scale"]);
+                w.Return(orig);
+                w.Return(x);
                 x = up;
             }
             for (int i = 0; i < t; i++) Array.Copy(x, i * d, full, i * 512, d);
         }
         processed += t;
-        return Down(full, 512, "encoder.downsample_output.bias");
+        w.Return(x);
+        var output = Down(full, 512, "encoder.downsample_output.bias");
+        w.Return(full);
+        return output;
     }
 }

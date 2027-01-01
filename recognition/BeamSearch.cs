@@ -57,7 +57,7 @@ internal sealed partial class Decoder
                 {
                     var state = path.Pending == 0 ? path.State : new Decoder(path.State, path.Pending);
                     for (int j = 0; j < 512; j++) joint[j] = Tanh(ep[i * 512 + j] + state.pred[j]);
-                    var tokens = w.Linear("joiner.output_linear", joint);
+                    var tokens = w.Linear("joiner.output_linear", joint, lang);
                     var duration = w.Linear("joiner.duration_linear", joint);
                     Array.Fill(tokens, float.NegativeInfinity, 32 + (1 - lang) * 1024, 1024);
                     Normalize(tokens);
@@ -66,6 +66,8 @@ internal sealed partial class Decoder
                     foreach (int id in Enumerable.Range(0, tokens.Length).OrderByDescending(j => tokens[j]).Take(width))
                         for (int d = id == 0 ? 1 : 0; d < duration.Length; d++)
                             candidates.Add((path.Score + tokens[id] + duration[d], id, d));
+                    w.Return(tokens);
+                    w.Return(duration);
                     foreach (var (score, id, d) in candidates.OrderByDescending(c => c.Score).Take(width))
                     {
                         var dest = d == 0 && round < 5 ? stay : buckets[Math.Min(t, i + Math.Max(1, d))];
@@ -75,6 +77,8 @@ internal sealed partial class Decoder
                 current = stay;
             }
         }
+        w.Return(ep);
+        w.Return(encoded);
         var best = buckets[t].MaxBy(p => p.Score)!;
         return string.Concat(best.Tokens.Select(id => w.Pieces[id])).Replace('▁', ' ').Trim();
     }
