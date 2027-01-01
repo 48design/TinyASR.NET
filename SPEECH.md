@@ -1,4 +1,6 @@
 # German speech recognition comparison
+> Historical single-pass measurement. See [the paired comparison with nine speakers](PERFORMANCE.md) for the optimized implementation.
+
 
 ## Scope
 
