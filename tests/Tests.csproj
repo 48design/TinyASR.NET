@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../livebench/LiveMeasurement.cs" Link="LiveMeasurement.cs" />
     <ProjectReference Include="../recognition/TinyAsr.csproj" />
     <None Update="mel.bin" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../audio/TinyAsr.Audio.csproj" />

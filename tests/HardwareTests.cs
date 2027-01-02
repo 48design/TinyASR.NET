@@ -12,6 +12,8 @@ internal static class HardwareTests
             baseline = single.Transcribe(clip);
         }
 
+        DeviceBlockTests.Run(modelPath, clip, baseline);
+
         var bad = new BrokenDevice();
         using var tuned = new Recognizer(modelPath, "de", new HardwareOptions
         {

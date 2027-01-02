@@ -6,7 +6,7 @@
     <Company>48DESIGN GmbH</Company>
     <Authors>48DESIGN GmbH</Authors>
     <Product>TinyASR.NET Live Benchmark</Product>
-    <Version>0.1.0-preview.2</Version>
+    <Version>0.1.0-preview.3</Version>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
@@ -19,11 +19,12 @@
   <ItemGroup>
     <ProjectReference Include="../gpu/TinyAsr.Gpu.csproj" />
     <ProjectReference Include="../recognition/TinyAsr.csproj" />
+    <Compile Include="../gpu/tests/DeviceChecks.cs" Link="DeviceChecks.cs" />
     <Compile Include="../livebench/LiveMeasurement.cs" Link="LiveMeasurement.cs" />
     <Compile Include="../cli/GermanWer.cs" Link="GermanWer.cs" />
     <None Include="../LICENSE;../NOTICE.md" CopyToPublishDirectory="PreserveNewest" Link="licenses/%(Filename)%(Extension)" />
     <None Include="$(NuGetPackageRoot)/ilgpu/1.5.3/LICENSE*.txt" Link="licenses/ILGPU-%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
-    <None Update="README.md" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="README.md;Benchmark-AB.cmd;Benchmark-Profile.cmd;Benchmark-Packed.cmd" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
   <Target Name="CopyRuntimeNotices" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-x64' and '$(SelfContained)' == 'true'">
     <ItemGroup>

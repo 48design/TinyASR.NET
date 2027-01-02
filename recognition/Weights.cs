@@ -256,7 +256,7 @@ internal sealed partial class Weights : IDisposable
         if (layer.Int8 is { } quantized) quantized.Run(x.Span, y.Span, bias);
         else if (layer.Int4 is { } matrix)
         {
-            if (TryDevice(matrix, x, bias, y, m)) return;
+            if (devices != null && TryDevice(layer, x, y, m)) return;
             if (SplitRows(m, layer.N, layer.K)) MultiplyRows(layer, x.Data, y.Data, m);
             else matrix.Multiply(x.Span, bias, y.Span, buffers[layer.K]);
         }

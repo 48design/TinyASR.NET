@@ -11,7 +11,7 @@ Create a .NET 11 console app and install the full package ID.
 ```text
 dotnet new console -n TinyAsrDemo -f net11.0
 cd TinyAsrDemo
-dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.2
+dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.3
 ```
 
 Download the [French/German model](https://raw.githubusercontent.com/dkaraush/tinyasr/caecfc07cc1ebc5cc13337642ae7641c56455a6d/models/fr-de.tzf.gz). Keep the file compressed. Supply up to 30 seconds of raw 16 kHz mono float32 little-endian PCM with samples between −1 and 1. Decode WAV or compressed audio before passing samples to TinyASR.NET.

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ILGPU;
 using ILGPU.Runtime.Cuda;
 using System.Runtime.InteropServices;
@@ -39,7 +40,7 @@ internal static class Machine
                 }
                 if (!found) { error = "Keine NVIDIA-CUDA-GPU gefunden."; return null; }
             }
-            return IlgpuAccelerator.TryCreateCuda(out error, index);
+            return IlgpuAccelerator.TryCreateCuda(out error, index, options.Profile, options.Packed);
         }
         catch (Exception ex) { error = ex.GetBaseException().Message; return null; }
     }
@@ -47,42 +48,98 @@ internal static class Machine
 
 internal static class Runner
 {
-    const long DeviceMinimum = 16L * 1024 * 1024;
-    sealed record Mode(string Name, Recognizer? Model, bool UsesCuda, LiveOptions? Settings);
+    const long ForcedMinimum = 16L * 1024 * 1024;
+    sealed record Mode(string Name, Recognizer? Model, LiveOptions? Settings, bool IsGpu, bool IsAuto, bool Blocks);
 
     internal static Report Run(RunOptions options,
         (string Model, string Vad, (string Id, string Path, string Reference)[] Clips) files,
-        string folder, Action<string> log, CancellationToken token)
+        string folder, int offlineThreads, Action<string> log, CancellationToken token)
     {
+        bool live = offlineThreads == 0;
         var clips = options.Quick ? files.Clips[..4] : files.Clips;
-        using var rust = new Reference(options, files.Model, files.Vad);
-        using var cpu = new Recognizer(files.Model, "de");
-        using var cuda = Machine.Cuda(options, out var error);
-        using var hybrid = OpenGpu(files.Model, cuda, ref error);
-        log(hybrid == null ? $"CUDA übersprungen · {error}" : $"CUDA · {cuda!.Name}");
-        var matched = new LiveOptions { RefreshInterval = TimeSpan.FromMilliseconds(320) };
-        var fast = new LiveOptions { FastFinish = true };
-        var modes = new List<Mode>
+        using var rust = new Reference(options, files.Model, files.Vad, offlineThreads);
+        int threads = Math.Max(1, offlineThreads);
+        var detector = live ? null : new SpeechDetector(files.Vad);
+        long cpuStart = Stopwatch.GetTimestamp();
+        using var cpu = new Recognizer(files.Model, "de", threads);
+        double cpuMs = Stopwatch.GetElapsedTime(cpuStart).TotalMilliseconds;
+        long deviceStart = Stopwatch.GetTimestamp();
+        using var accelerator = Machine.Cuda(options, out var error);
+        var cuda = accelerator;
+        double deviceMs = Stopwatch.GetElapsedTime(deviceStart).TotalMilliseconds;
+        int projectionsChecked = 0, blocksChecked = 0;
+        if (cuda != null)
         {
-            new("Rust", null, false, null),
-            new("C# CPU", cpu, false, matched),
-            new("C# CPU Fast", cpu, false, fast)
-        };
-        if (hybrid != null)
-        {
-            modes.Insert(2, new("C# CUDA", hybrid, true, matched));
-            modes.Add(new("C# CUDA Fast", hybrid, true, fast));
+            try
+            {
+                projectionsChecked = DeviceChecks.Verify(cuda);
+                blocksChecked = DeviceChecks.VerifyBlocks(cuda);
+                log($"CUDA · {projectionsChecked} Projektionswerte und {blocksChecked} Blockwerte geprüft");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                error = "CUDA-Selbsttest fehlgeschlagen · " + ex.GetBaseException().Message;
+                cuda = null;
+            }
         }
-        var report = new Report(rust.Digest, options, clips.Length, cuda?.Name, error);
+        var report = new Report(rust.Digest, options, clips.Length, cuda?.Name, error, offlineThreads)
+        {
+            ProjectionValuesChecked = projectionsChecked, BlockValuesChecked = blocksChecked
+        };
+        report.ModelLoadMs.Add("C# CPU", cpuMs);
+        if (cuda != null) report.CudaInitMs = deviceMs;
+        log(cuda == null ? $"CUDA übersprungen · {error}" : $"CUDA · {cuda.Name} · Init {deviceMs:F0} ms");
+
+        var modes = new List<Mode> { new("Rust", null, null, false, false, false) };
+        var matched = new LiveOptions { BeamWidth = 4, RefreshInterval = TimeSpan.FromMilliseconds(320) };
+        var fast = matched with { RefreshInterval = TimeSpan.FromMilliseconds(3200), FastFinish = true };
+        void Add(string name, Recognizer model, bool gpu, bool auto = false, bool blocks = false)
+        {
+            modes.Add(new(name, model, live ? matched : null, gpu, auto, blocks));
+            if (live) modes.Add(new(name + " Fast", model, fast, gpu, auto, blocks));
+        }
+
+        Recognizer? OpenGpu(string name, bool blocks, bool auto = false)
+        {
+            if (cuda == null) return null;
+            long start = Stopwatch.GetTimestamp();
+            try
+            {
+                var hardware = new HardwareOptions
+                {
+                    MaxThreads = threads, AutoTune = false, Accelerator = cuda,
+                    RequireDeviceSpeedup = auto, MinimumDeviceOperations = auto ? 64L * 1024 * 1024 : ForcedMinimum,
+                    UseFeedForwardBlocks = blocks
+                };
+                var model = new Recognizer(files.Model, "de", hardware);
+                report.ModelLoadMs.Add(name, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                if (model.AcceleratorError == null)
+                {
+                    Add(name, model, true, auto, blocks);
+                    return model;
+                }
+                report.Rejected[name] = model.AcceleratorError;
+                model.Dispose();
+            }
+            catch (Exception ex) { report.Rejected[name] = ex.GetBaseException().Message; }
+            log($"{name} übersprungen · {report.Rejected[name]}");
+            return null;
+        }
+
+        Add("C# CPU", cpu, false);
+        using var standalone = options.Compare ? OpenGpu("C# CUDA Proj", false) : null;
+        using var fused = OpenGpu("C# CUDA", true);
+        using var adaptive = options.Compare ? OpenGpu("C# Auto", true, true) : null;
+        modes = modes.OrderBy(m => m.Settings?.FastFinish == true).ToList();
         int target = clips.Length * options.Rounds * modes.Count, done = 0;
-        log($"Warm-up · {clips.Length} Aufnahmen · Durchläufe {options.Rounds} · 100-ms-Pakete");
+        log($"Warm-up · {clips.Length} Aufnahmen · Durchläufe {options.Rounds} · {(live ? 100 : 1000)}-ms-Pakete");
         for (int round = 0; round <= options.Rounds; round++)
         for (int i = round == 0 ? clips.Length - 1 : 0; i < clips.Length; i++)
         {
             var (id, path, reference) = clips[i];
             var bytes = File.ReadAllBytes(path);
             if (bytes.Length == 0 || bytes.Length % 4 != 0) throw new InvalidDataException(id);
-            var pcm = MemoryMarshal.Cast<byte, float>(bytes.AsSpan());
+            var pcm = MemoryMarshal.Cast<byte, float>(bytes.AsSpan()).ToArray();
             var digest = Convert.ToHexString(SHA256.HashData(bytes));
             var words = GermanWer.Words(reference);
             if (words.Length == 0) throw new InvalidDataException($"Leere Referenz {id}.");
@@ -91,53 +148,62 @@ internal static class Runner
                 token.ThrowIfCancellationRequested();
                 var mode = modes[(pass + i + round) % modes.Count];
                 if (round > 0) done++;
-                if (mode.UsesCuda && report.CudaError != null) continue;
+                if (report.Rejected.ContainsKey(mode.Name)) continue;
                 string step = round == 0 ? "Warm-up" : $"{done,2}/{target}";
                 log($"{step,-7}   {id}   {mode.Name}");
                 long projections = mode.Model?.AcceleratedProjections ?? 0;
+                long blocks = mode.Model?.AcceleratedFeedForwardBlocks ?? 0;
                 LiveMeasurement measurement;
+                GpuProfile? counters = null;
                 try
                 {
-                    measurement = mode.Model == null
-                        ? rust.Measure(path, token)
-                        : LiveMeasurement.Measure(mode.Model.StartLive(files.Vad, mode.Settings), pcm);
+                    if (mode.IsGpu) cuda!.ResetProfile();
+                    measurement = mode.Model == null ? rust.Measure(path, token)
+                        : live ? LiveMeasurement.Measure(mode.Model.StartLive(files.Vad, mode.Settings), pcm, token)
+                        : Offline(mode.Model, pcm, detector!, token);
+                    if (!live && measurement.PushMaxUs > 0)
+                        throw new InvalidDataException("Die Rust-Referenz unterstützt keinen Offline-Vergleich. Bitte neu bauen.");
                     projections = (mode.Model?.AcceleratedProjections ?? 0) - projections;
-                    if (mode.UsesCuda && (projections == 0 || mode.Model!.AcceleratorError != null))
-                        throw new InvalidOperationException(mode.Model?.AcceleratorError ?? "Keine bestätigte CUDA-Projektion.");
+                    blocks = (mode.Model?.AcceleratedFeedForwardBlocks ?? 0) - blocks;
+                    if (mode.IsGpu)
+                    {
+                        counters = cuda!.GetProfile();
+                        if (mode.Model!.AcceleratorError is string detail) throw new InvalidOperationException(detail);
+                        if (!mode.IsAuto && round > 0 && (projections == 0 || mode.Blocks && blocks == 0))
+                            throw new InvalidOperationException("Erzwungener CUDA-Pfad ohne bestätigte Ausführung.");
+                    }
                 }
-                catch (Exception ex) when (mode.UsesCuda && ex is not OperationCanceledException)
+                catch (Exception ex) when (mode.IsGpu && ex is not OperationCanceledException)
                 {
-                    report.CudaError = ex.GetBaseException().Message;
-                    log("CUDA-Lauf verworfen · " + report.CudaError);
+                    foreach (var m in modes.Where(m => m.Model == mode.Model))
+                        report.Rejected[m.Name] = ex.GetBaseException().Message;
+                    log($"{mode.Name} verworfen · {report.Rejected[mode.Name]}");
                     continue;
                 }
-                if (round == 0) continue;
+                if (round == 0)
+                {
+                    report.Warmup.Add(new(mode.Name, measurement.TotalUs, counters));
+                    continue;
+                }
                 var edits = GermanWer.Distance(words, GermanWer.Words(measurement.Text));
-                report.Rows.Add(new(round, id, mode.Name, mode.UsesCuda, pcm.Length, digest, projections,
-                    words.Length, edits, reference, measurement));
-                log($"          {measurement.TotalUs / 1e6:F2} s    Finish {measurement.FinishUs / 1000d:F1} ms    {edits}/{words.Length} Wortfehler");
+                report.Rows.Add(new(round, id, mode.Name, projections > 0, pcm.Length, digest, projections,
+                    words.Length, edits, reference, measurement, blocks, counters));
+                log($"          {measurement.TotalUs / 1e6:F2} s    {edits}/{words.Length} Wortfehler" +
+                    (mode.IsGpu ? $"    {projections} Projektionen · {blocks} Blöcke" : ""));
             }
             if (round > 0) report.Checkpoint(folder);
         }
-        report.Finish(folder);
+        if (adaptive != null) report.DeviceSelections = adaptive.DeviceSelections.ToArray();
+        report.Finish(folder, modes.Select(m => m.Name));
         return report;
     }
 
-    static Recognizer? OpenGpu(string modelPath, IlgpuAccelerator? device, ref string? error)
+    static LiveMeasurement Offline(Recognizer model, float[] pcm, SpeechDetector detector, CancellationToken token)
     {
-        if (device == null) return null;
-        try
-        {
-            var model = new Recognizer(modelPath, "de", new HardwareOptions
-            {
-                MaxThreads = 1, AutoTune = false, Accelerator = device,
-                RequireDeviceSpeedup = false, MinimumDeviceOperations = DeviceMinimum
-            });
-            if (model.AcceleratorError == null) return model;
-            error = model.AcceleratorError;
-            model.Dispose();
-        }
-        catch (Exception ex) { error = ex.GetBaseException().Message; }
-        return null;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetTimestamp();
+        string text = string.Join(" ", model.TranscribeRecording(pcm, detector, 4, token).Select(s => s.Text));
+        long elapsed = Stopwatch.GetElapsedTime(start).Ticks / 10;
+        return new(elapsed, 0, 0, 0, 0, GC.GetAllocatedBytesForCurrentThread() - before, text);
     }
 }

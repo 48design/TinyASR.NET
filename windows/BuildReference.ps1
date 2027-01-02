@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $revision = 'caecfc07cc1ebc5cc13337642ae7641c56455a6d'
 $repository = 'https://github.com/dkaraush/tinyasr.git'
 $work = Join-Path ([IO.Path]::GetTempPath()) ('tinyasr-reference-' + [Guid]::NewGuid().ToString('N'))
-$source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../bench/live.rs')).Path
+$source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'reference.rs')).Path
 
 function Invoke-ReferenceBuildTool([string] $Program) {
     & $Program @args
@@ -37,11 +37,10 @@ try {
     $binary = Join-Path $work 'tinyasr-reference.exe'
     $flags = @()
     if ($Target -eq 'x86_64-pc-windows-gnu') { $flags = @('-C', 'link-arg=-Wl,--no-insert-timestamp') }
-    Copy-Item -LiteralPath $source -Destination (Join-Path $work 'live.rs')
     Push-Location -LiteralPath $work
     try {
         Invoke-ReferenceBuildTool rustc --edition 2024 -O -C panic=abort -C codegen-units=1 --crate-name tinyasr --crate-type rlib --target $Target "@$features" src/lib.rs -o $library
-        Invoke-ReferenceBuildTool rustc --edition 2024 -O -C panic=abort -C strip=symbols --target $Target @flags live.rs --extern "tinyasr=$library" -o $binary
+        Invoke-ReferenceBuildTool rustc --edition 2024 -O -C panic=abort -C strip=symbols --target $Target @flags $source --extern "tinyasr=$library" -o $binary
     }
     finally { Pop-Location }
 

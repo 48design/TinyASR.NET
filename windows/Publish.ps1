@@ -20,6 +20,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Windows publish failed.' }
 
     foreach ($relative in @('reference/tinyasr-reference.exe', 'TinyASR.Benchmark.exe', 'README.md',
+        'Benchmark-AB.cmd', 'Benchmark-Profile.cmd', 'Benchmark-Packed.cmd',
         'licenses/dotnet-LICENSE.txt', 'licenses/dotnet-THIRD-PARTY-NOTICES.txt',
         'licenses/ILGPU-LICENSE.txt', 'licenses/Concentus.txt', 'licenses/Snappier.txt', 'licenses/LICENSE', 'licenses/NOTICE.md')) {
         if (!(Test-Path -LiteralPath (Join-Path $work $relative) -PathType Leaf)) { throw "Missing $relative" }

@@ -9,7 +9,7 @@ The .NET 11 package contains `TinyAsr.dll`, `TinyAsr.Audio.dll` and `TinyAsr.Int
 Use the [Quick start](README.md#quick-start) for a published version. To try the preview directly from a local `.nupkg`, put the file in an empty folder. In a .NET 11 project, point the package manager at that folder.
 
 ```text
-dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.2 --source "C:\Packages"
+dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.3 --source "C:\Packages"
 ```
 
 ## Build and verify a local package
@@ -22,7 +22,7 @@ dotnet pack recognition/TinyAsr.csproj -c Release -o $feed
 $probe = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 dotnet new console -o $probe -n Probe -f net11.0 --no-restore
 Set-Location $probe
-dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.2 --no-restore
+dotnet package add 48DESIGN.TinyASR.NET --version 0.1.0-preview.3 --no-restore
 dotnet restore --source $feed --packages ./packages
 ```
 
@@ -63,3 +63,19 @@ dotnet run -c Release --no-restore -- "$cache\fr-de.tzf" "$cache\4705_13109_0000
 ```
 
 The first line contains the offline transcript. The following lines show live commits from 100 ms input blocks and the final flush. The two decoding modes can choose different words. For an interactive display, also handle partial hypotheses and replacements as described in [Live sessions](LIVE.md).
+
+## Local CUDA preview
+
+The source builds **0.1.0-preview.3** for both packages. The published CPU preview.2 predates the block interface. Build both from the same checkout and use an isolated package cache when iterating on a version.
+
+```powershell
+$feed = Join-Path $PWD 'artifacts/packages'
+dotnet pack recognition/TinyAsr.csproj -c Release -o $feed
+dotnet pack gpu/TinyAsr.Gpu.csproj -c Release -o $feed
+dotnet new console -n CudaProbe -f net11.0 --no-restore -o ./artifacts/CudaProbe
+Set-Location ./artifacts/CudaProbe
+dotnet package add 48DESIGN.TinyASR.NET.Cuda --version 0.1.0-preview.3 --no-restore
+dotnet restore --packages ../probe-cache --source $feed --source https://api.nuget.org/v3/index.json
+```
+
+Use the [CUDA sample](gpu/README.md) with a local model. The add-on depends on the CPU package and ILGPU. Applications that need their GPU for other work can reference just the CPU package. Keep both previews local until the [hardware validation](GPU_PERFORMANCE.md) is complete.

@@ -2,6 +2,9 @@ using TinyAsr.Audio;
 using System.Runtime.InteropServices;
 using TinyAsr.Int4;
 
+if (args is ["--trace-blocks", var cache]) { DeviceBlockTests.Trace(cache); return; }
+if (args is ["--trace-blocks", var folder, "live" or "fast"]) { DeviceBlockTests.Trace(folder, args[2]); return; }
+if (args is ["--check-blocks", var dir, "live" or "fast"]) { DeviceBlockTests.Trace(dir, args[2], fixedClock: true); return; }
 CheckValidation();
 CheckAudio();
 ProjectionTests.Run();

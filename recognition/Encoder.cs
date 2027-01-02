@@ -9,7 +9,7 @@ internal sealed partial class Encoder(Weights w, int language, bool live)
 {
     readonly Dictionary<string, float[]> history = [];
     int left;
-    static Tensor Swoosh(Tensor x, bool right = false)
+    internal static Tensor Swoosh(Tensor x, bool right = false)
     {
         int i = 0;
         if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
@@ -65,7 +65,7 @@ internal sealed partial class Encoder(Weights w, int language, bool live)
         }
         return x;
     }
-    static void Add(Tensor x, Tensor y)
+    internal static void Add(Tensor x, Tensor y)
     {
         int i = 0;
         for (; i <= x.Length - Vector<float>.Count; i += Vector<float>.Count)
@@ -274,7 +274,11 @@ internal sealed partial class Encoder(Weights w, int language, bool live)
         return f;
     }
 
-    void Feed(ProjectionKeys keys, Tensor x) => Residual(keys, x, Swoosh(w.Project(keys.Input, x)));
+    void Feed(ProjectionKeys keys, Tensor x)
+    {
+        if (w.HasFeedForward && w.TryFeedForward(keys, x)) return;
+        Residual(keys, x, Swoosh(w.Project(keys.Input, x)));
+    }
 
     void Residual(ProjectionKeys keys, Tensor x, Tensor y)
     {

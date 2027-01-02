@@ -19,7 +19,8 @@ internal sealed record LiveMeasurement(long TotalUs, long FinishUs, long PushP95
         return new(Time(0), Time(1), Time(2), Time(3), checked((int)Time(4)), null, fields[6]);
     }
 
-    internal static LiveMeasurement Measure(Recognizer.LiveSession live, ReadOnlySpan<float> pcm)
+    internal static LiveMeasurement Measure(Recognizer.LiveSession live, ReadOnlySpan<float> pcm,
+        CancellationToken token = default)
     {
         var times = new long[(pcm.Length + 1599) / 1600];
         int partials = 0;
@@ -38,11 +39,13 @@ internal sealed record LiveMeasurement(long TotalUs, long FinishUs, long PushP95
         long start = Stopwatch.GetTimestamp();
         for (int i = 0; i < pcm.Length; i += 1600)
         {
+            token.ThrowIfCancellationRequested();
             long at = Stopwatch.GetTimestamp();
             var events = live.Push(pcm.Slice(i, Math.Min(1600, pcm.Length - i)));
             times[i/1600] = Stopwatch.GetElapsedTime(at).Ticks / 10;
             Accept(events);
         }
+        token.ThrowIfCancellationRequested();
         long t = Stopwatch.GetTimestamp();
         var last = live.Finish();
         long finish = Stopwatch.GetElapsedTime(t).Ticks / 10;

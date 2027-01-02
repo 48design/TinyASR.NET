@@ -1,14 +1,29 @@
 <Project Sdk="Microsoft.NET.Sdk">
- <PropertyGroup>
-  <TargetFramework>net11.0</TargetFramework>
-  <ImplicitUsings>enable</ImplicitUsings>
-  <Nullable>enable</Nullable>
-  <IsPackable>false</IsPackable>
- </PropertyGroup>
- <ItemGroup>
-  <Compile Remove="tests/**/*.cs" />
-  <InternalsVisibleTo Include="GpuTests" />
-  <ProjectReference Include="../recognition/TinyAsr.csproj" />
-  <PackageReference Include="ILGPU" Version="1.5.3" />
- </ItemGroup>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PackageId>48DESIGN.TinyASR.NET.Cuda</PackageId>
+    <Version>0.1.0-preview.3</Version>
+    <Title>TinyASR.NET experimental CUDA backend by 48DESIGN GmbH</Title>
+    <Authors>48DESIGN GmbH</Authors>
+    <Company>48DESIGN GmbH</Company>
+    <Copyright>Copyright © 48DESIGN GmbH and TinyASR contributors</Copyright>
+    <Description>Optional experimental ILGPU CUDA backend for 48DESIGN.TinyASR.NET with resident Zipformer feed-forward blocks, grouped INT4 projections, diagnostics and automatic CPU fallback. Requires a compatible NVIDIA driver for GPU execution.</Description>
+    <PackageTags>speech-to-text;asr;zipformer;int4;cuda;ilgpu;tinyasr;48design</PackageTags>
+    <PackageProjectUrl>https://github.com/48design/TinyASR.NET</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/48design/TinyASR.NET.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+    <InternalsVisibleTo Include="GpuTests" />
+    <ProjectReference Include="../recognition/TinyAsr.csproj" />
+    <PackageReference Include="ILGPU" Version="1.5.3" />
+    <None Update="README.md" Pack="true" PackagePath="/" />
+    <None Include="../assets/icon.png;../LICENSE;../NOTICE.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
 </Project>

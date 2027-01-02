@@ -1,4 +1,4 @@
-# CPU calibration and optional CUDA projections
+# CPU calibration and optional CUDA acceleration
 
 The ordinary recognizer runs on one CPU thread by default. It requires no GPU runtime or external packages. The hardware options overload enables local thread calibration.
 
@@ -21,7 +21,7 @@ Selections stay with the recognizer. Construct the recognizer before starting ca
 
 ## Experimental CUDA backend
 
-Reference [gpu/TinyAsr.Gpu.csproj](gpu/TinyAsr.Gpu.csproj) explicitly. This optional project uses ILGPU 1.5.3 with dynamic kernel compilation and requires a compatible NVIDIA driver to execute on CUDA. It is separate from the core build and package. Use the regular managed runtime for this backend.
+Reference [gpu/TinyAsr.Gpu.csproj](gpu/TinyAsr.Gpu.csproj) or build the [two local preview packages](PACKAGING.md#local-cuda-preview). This optional project uses ILGPU 1.5.3 with dynamic kernel compilation and requires a compatible NVIDIA driver to execute on CUDA. It is separate from the core build and package. Use the regular managed runtime for this backend.
 
 ```csharp
 using TinyAsr;
@@ -38,27 +38,30 @@ if (model.AcceleratorError != null) Console.Error.WriteLine(model.AcceleratorErr
 
 A missing driver or device returns a null accelerator. The caller owns the accelerator and must dispose it after the recognizer. Keep the recognizer on a single calling thread at a time. A shared accelerator serializes device calls and reuses device buffers.
 
-When enabled, the model uploads packed four-bit weights and scales at load time. The accelerator needs the original signed codes, so enabling it bypasses the prepacked CPU cache. The CPU weights remain available for recovery. Eligible projections use a GPU kernel to quantize input groups of 64 values, then a second kernel computes their grouped products. The host applies any bias after readback. The remaining speech pipeline runs on the CPU.
+The accelerator uploads packed four-bit weights and scales at load time. It needs the original signed codes, so enabling it bypasses the prepacked CPU cache. CPU weights stay available for recovery. The device caches biases and retains buffers at their high-water marks. Model loading, memory use and calibration can outweigh any GPU savings. Leave the accelerator unset for CPU-only workloads, especially when an LLM needs the available VRAM.
 
-By default, only INT4 layers with at least 67,108,864 multiply-accumulates per invocation are candidates. Set `MinimumDeviceOperations` to change this threshold. For the first eligible call of each layer, the CPU provides the returned value. The device result must agree within `1e-5 × (1 + abs(cpu))` per element. A numerical mismatch or a device exception disables the backend for that recognizer, frees uploaded matrices and returns to CPU inference.
+### What runs on the device
 
-The first trial includes device transfers and is a single timing sample. Slower layers remain on the CPU. Set `RequireDeviceSpeedup = false` to exercise verified layers regardless of measured time. The timing gate and numerical check run once per layer. Different batch lengths and floating-point rounding can change subsequent performance and recognition output. Check latency, word errors and `AcceleratedProjections` with representative recordings before enabling this in production.
+The optional `IFeedForwardAccelerator` extends `IInt4Accelerator`. Existing implementations of `IInt4Accelerator` and `IDeviceMatrix` continue to work. A block takes an immutable host input and a separate output. The backend determines the lifetime of intermediates and must complete the readback before returning.
 
-## Verification
+For an eligible Zipformer feed-forward pair the ILGPU implementation uploads the residual input once. It quantizes groups of 64, projects with bias and SwooshL, quantizes the hidden tensor and projects with bias plus the residual. These four kernels use one stream and share quantization buffers. Only the result returns to the host. A failed operation leaves the original residual available for a CPU recomputation. Set `UseFeedForwardBlocks = false` for the per-projection path, which also adds bias on the device. Other encoder operations such as normalization, attention mixing and convolutions continue to use the CPU. Their eligible INT4 projections can still run individually on CUDA.
 
-```text
+The default kernels use packed weights and explicit rounding. To try warp-level quantization and signed DP4A, call `IlgpuAccelerator.TryCreateCuda(out var error, 0, profile: false, packed: true)`. Packed mode requires 32-lane warps and NVIDIA compute capability 6.1 or later. Driver and ILGPU support are also necessary. Keep it opt-in until it passes the [physical comparison](GPU_PERFORMANCE.md) on the intended machine. A CUDA installation alone does not establish a speed advantage.
+
+### Selection and recovery
+
+- The default threshold is 67,108,864 multiply-accumulates per projection. Both projections in a compatible pair have the same count. Use `MinimumDeviceOperations` to change it. `AutoTune` controls CPU tuning separately.
+- For each eligible matrix or block used on the device, the initial call compares against its own CPU result. The host value is returned. Both outputs must be finite and every element must agree within `1e-5 × (1 + abs(cpu))`. The timing cache never transfers numerical trust to another matrix. Later calls rely on the verified implementation.
+- With `RequireDeviceSpeedup = true`, the first use of a new shape warms both paths before timing. Three paired trials alternate execution order. The median synchronized device time, including transfers, must be below 95% of the CPU median. Blocks are timed end to end. `Recognizer.DeviceSelections` exposes the measured medians and choices.
+- The recognizer caches decisions per input and output dimension, power-of-two row range, block or single projection, and streaming or full-context encoder pass. Live corrections use the full-context encoder. Calibration stops admitting new shapes after 24 decisions or 500 ms of completed timed batches. An in-progress batch may exceed that time. Unseen shapes then stay on the CPU. The limit excludes uploads and first-use verification.
+- Set `RequireDeviceSpeedup = false` to force eligible verified work, including on slow hardware. A mismatch or a reported device failure disables device execution for that recognizer, frees its matrices and preserves the CPU path. Check `AcceleratorError`. Cancellation propagates to the caller.
+- `AcceleratedProjections` counts results used by the recognizer. An accepted block adds two projections and one to `AcceleratedFeedForwardBlocks`. `GetProfile()` also counts device trials. `ResetProfile()` clears interval measurements while retaining initialization time and current device memory. Enable `profile: true` only for diagnostics. Stream markers and explicit waits affect timing.
+
+### Validation
+
+```powershell
 dotnet run -c Release --project gpu/tests/GpuTests.csproj
+dotnet run -c Release --project gpu/tests/GpuTests.csproj -- --require-cuda
 ```
 
-The test compares 3,621 output values with a scalar INT4 reference using ILGPU's CPU accelerator. It repeats the checks on CUDA when a device is available. The CPU simulator passed on the development host, which had no CUDA device. Physical GPU performance and correctness remain unverified. The main integration tests also inject an invalid accelerator, verify numerical rejection and compare the recovered transcript with serial recognition.
-
-### CPU diagnostic
-
-A Release run on the shared virtual AMD EPYC 9V74 used .NET 11.0.1, Linux affinity 5–8 and `DOTNET_PROCESSOR_COUNT=4`. Each cap used a fresh recognizer in a new process. The table shows the selected worker count and the median for the selected projection in microseconds.
-
-| Worker cap | 32 rows | 128 rows | 512 rows |
-|---|---:|---:|---:|
-| 2 | 1 / 26.0 µs | 1 / 101.3 µs | 1 / 445.2 µs |
-| 4 | 1 / 39.4 µs | 1 / 119.4 µs | 1 / 2,223.9 µs |
-
-No parallel candidate cleared the 10% margin at either cap in this run. The serial baseline itself varied substantially under contention. Recalibrate on the target machine. Both tuned recognizers reproduced the fixed single-thread offline and streaming transcripts and all 22 streaming word records, including timestamps, on German MLS clip 4705_13109_000003 with 1,600-sample packets. See [the input preparation steps](SPEECH.md).
+The first command exercises scalar and warp paths on the ILGPU CPU simulator with profiling on and off, then uses CUDA when available. The second fails if either CUDA variant is unavailable. Each pass checks 3,621 projection values and 5,760 block values against CPU references, including zero groups, signed ties, non-square shapes, variable batches, bias changes, buffer reuse, alias rejection and disposal. The simulator emulates the packed integer products. Native DP4A still requires hardware validation. Model tests also inject corruption, cancellation and a failure after writing part of a result.
